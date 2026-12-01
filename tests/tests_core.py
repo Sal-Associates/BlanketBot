@@ -1,5 +1,6 @@
 """
 Tests for pure logic and database functions.
+No Discord connection required.
 """
 import os
 import sys
@@ -194,3 +195,33 @@ class TestMessageLinkRegex:
 
     def test_plain_id_does_not_match(self):
         assert MESSAGE_LINK_RE.search("123456789012345678") is None
+
+
+from types import SimpleNamespace
+from utils import defang_mentions
+
+
+class TestDefangMentions:
+    def _guild(self):
+        roles = {111: SimpleNamespace(name="Member"), 222: SimpleNamespace(name="we`ird")}
+        members = {333: SimpleNamespace(display_name="Sal")}
+        return SimpleNamespace(get_role=roles.get, get_member=members.get)
+
+    def test_role_mention_shows_name_in_code(self):
+        assert defang_mentions('Channel "<@&111>" not found.', self._guild()) == 'Channel "`@Member`" not found.'
+
+    def test_user_mention_shows_name_in_code(self):
+        assert defang_mentions("<@333> and <@!333>", self._guild()) == "`@Sal` and `@Sal`"
+
+    def test_everyone_and_here(self):
+        assert defang_mentions("@everyone @here", self._guild()) == "`@everyone` `@here`"
+
+    def test_unknown_ids_and_no_guild_fall_back_to_raw_token(self):
+        assert defang_mentions("<@&999>", self._guild()) == "`<@&999>`"
+        assert defang_mentions("<@&111>", None) == "`<@&111>`"
+
+    def test_backticks_in_names_are_stripped(self):
+        assert defang_mentions("<@&222>", self._guild()) == "`@weird`"
+
+    def test_plain_text_untouched(self):
+        assert defang_mentions("nothing to see", self._guild()) == "nothing to see"

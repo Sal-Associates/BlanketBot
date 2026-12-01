@@ -3,7 +3,7 @@ import discord
 from discord.ext import commands
 import db
 from checks import _is_mod, administrator_check
-from utils import INVITE_RE, LINK_RE
+from utils import INVITE_RE, LINK_RE, defang_mentions
 
 THRESHOLD_RANGES = {
     "caps_threshold":    (50, 100),
@@ -154,7 +154,8 @@ class Automod(commands.Cog):
             try:
                 await message.channel.send(
                     f"{member.mention} Your message was removed for violating server rules.",
-                    delete_after=5
+                    delete_after=5,
+                    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=[member])
                 )
             except discord.HTTPException:
                 pass
@@ -588,7 +589,7 @@ class Automod(commands.Cog):
         if isinstance(error, commands.CheckFailure):
             await ctx.send("You don't have permission to configure automod.")
         elif isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
-            await ctx.send(f"❌ {error}")
+            await ctx.send(f"❌ {defang_mentions(str(error), ctx.guild)}")
 
 
 async def setup(bot):

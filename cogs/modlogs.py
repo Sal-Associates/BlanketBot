@@ -3,6 +3,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 import db
+from utils import defang_mentions
 from checks import moderator_check, slash_mod_check
 
 CASES_PER_PAGE = 5
@@ -227,7 +228,7 @@ class ModLogs(commands.Cog):
         if isinstance(error, commands.MemberNotFound):
             await ctx.send("Member not found.")
         elif isinstance(error, commands.BadArgument):
-            await ctx.send(f"Bad argument: {error}")
+            await ctx.send(f"Bad argument: {defang_mentions(str(error), ctx.guild)}")
 
 
 async def setup(bot):
