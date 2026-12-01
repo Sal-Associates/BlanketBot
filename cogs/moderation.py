@@ -6,7 +6,7 @@ from discord.ext import commands
 from datetime import timedelta
 import db
 from checks import moderator_check, administrator_check, slash_mod_check, slash_admin_check
-from utils import parse_duration, format_duration, role_check, auto_unmute as _auto_unmute
+from utils import parse_duration, format_duration, role_check, auto_unmute as _auto_unmute, defang_mentions
 
 
 class Moderation(commands.Cog):
@@ -332,7 +332,7 @@ class Moderation(commands.Cog):
         elif isinstance(error, commands.MissingRequiredArgument):
             await ctx.send(f"Missing argument: `{error.param.name}`.")
         elif isinstance(error, commands.BadArgument):
-            await ctx.send(f"Bad argument: {error}")
+            await ctx.send(f"Bad argument: {defang_mentions(str(error), ctx.guild)}")
 
 
 async def setup(bot):

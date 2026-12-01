@@ -1,6 +1,7 @@
 import discord
 from discord.ext import commands
 import db
+from utils import defang_mentions
 from checks import administrator_check
 
 
@@ -141,7 +142,7 @@ class Lockdown(commands.Cog):
         if isinstance(error, commands.CheckFailure):
             await ctx.send("You don't have permission to use lockdown commands.")
         elif isinstance(error, (commands.BadArgument, commands.MissingRequiredArgument)):
-            await ctx.send(f"❌ {error}")
+            await ctx.send(f"❌ {defang_mentions(str(error), ctx.guild)}")
 
 
 async def setup(bot):

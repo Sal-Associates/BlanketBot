@@ -4,6 +4,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 import db
+from utils import defang_mentions
 from checks import moderator_check, administrator_check, slash_mod_check
 
 
@@ -165,7 +166,7 @@ class Channel(commands.Cog):
         if isinstance(error, commands.MissingPermissions):
             await ctx.send("You don't have permission to do that.")
         elif isinstance(error, commands.BadArgument):
-            await ctx.send(f"❌ {error}")
+            await ctx.send(f"❌ {defang_mentions(str(error), ctx.guild)}")
 
 
 async def setup(bot):
