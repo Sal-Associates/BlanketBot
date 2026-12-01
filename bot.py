@@ -61,7 +61,7 @@ async def _restore_timed_mutes():
             asyncio.create_task(_auto_unmute(row["id"], member, role, delay))
 
 
-from utils import auto_unmute as _auto_unmute, defang_mentions
+from utils import auto_unmute as _auto_unmute, error_embed
 
 
 @bot.tree.error
@@ -89,7 +89,7 @@ async def on_command_error(ctx, error):
     elif isinstance(error, commands.MissingRequiredArgument):
         await ctx.send(f"❌ Missing argument: `{error.param.name}`.")
     elif isinstance(error, commands.BadArgument):
-        await ctx.send(f"❌ Bad argument: {defang_mentions(str(error), ctx.guild)}")
+        await ctx.send(embed=error_embed(f"❌ Bad argument: {error}"))
     else:
         raise error
 

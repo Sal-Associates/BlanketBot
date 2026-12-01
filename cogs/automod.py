@@ -3,7 +3,7 @@ import discord
 from discord.ext import commands
 import db
 from checks import _is_mod, administrator_check
-from utils import INVITE_RE, LINK_RE, defang_mentions
+from utils import INVITE_RE, LINK_RE, error_embed
 
 THRESHOLD_RANGES = {
     "caps_threshold":    (50, 100),
@@ -589,7 +589,7 @@ class Automod(commands.Cog):
         if isinstance(error, commands.CheckFailure):
             await ctx.send("You don't have permission to configure automod.")
         elif isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
-            await ctx.send(f"❌ {defang_mentions(str(error), ctx.guild)}")
+            await ctx.send(embed=error_embed(f"❌ {error}"))
 
 
 async def setup(bot):

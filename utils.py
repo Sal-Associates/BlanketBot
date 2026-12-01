@@ -7,22 +7,9 @@ SNOWFLAKE_RE = re.compile(r"^\d{17,20}$")
 LINK_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 
-_MENTION_TOKEN_RE = re.compile(r"<@&(\d+)>|<@!?(\d+)>|@everyone|@here")
+def error_embed(message: str) -> discord.Embed:
+    return discord.Embed(description=message, color=discord.Color.red())
 
-
-def defang_mentions(text: str, guild=None) -> str:
-    def repl(m):
-        token = m.group(0)
-        if guild is not None and m.group(1):
-            role = guild.get_role(int(m.group(1)))
-            if role:
-                return f"`@{role.name.replace(chr(96), '')}`"
-        elif guild is not None and m.group(2):
-            member = guild.get_member(int(m.group(2)))
-            if member:
-                return f"`@{member.display_name.replace(chr(96), '')}`"
-        return f"`{token}`"
-    return _MENTION_TOKEN_RE.sub(repl, text)
 
 
 INVITE_RE = re.compile(
