@@ -4,25 +4,12 @@ from datetime import timedelta
 
 MENTION_RE = re.compile(r"^<@!?(\d+)>$")
 SNOWFLAKE_RE = re.compile(r"^\d{17,20}$")
-LINK_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+
 
 
 def error_embed(message: str) -> discord.Embed:
     return discord.Embed(description=message, color=discord.Color.red())
 
-
-
-INVITE_RE = re.compile(
-    r"(?:https?://)?(?:www\.)?"
-    r"(?:"
-    r"discord\.(?:gg|io|me|li)"
-    r"|discordapp\.com/invite"
-    r"|discord\.com/invite"
-    r"|t\.me"
-    r"|telegram\.(?:me|dog)"
-    r")/\S+",
-    re.IGNORECASE,
-)
 
 _DURATION_RE = re.compile(
     r"^(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$",
@@ -92,17 +79,74 @@ def role_check(actor: discord.Member, member: discord.Member) -> bool:
     return actor.top_role > member.top_role
 
 
-async def auto_unmute(mute_id: int, member, role, delay: float):
-    """Shared timed-mute expiry logic used by moderation.py and bot.py."""
+async def unmute_after(bot, guild_id: int, user_id: int, delay: float, expires_at: int):
     import asyncio
     import db
     await asyncio.sleep(delay)
-    with db.get_db() as conn:
-        row = conn.execute("SELECT id FROM timed_mutes WHERE id = ?", (mute_id,)).fetchone()
-        if not row:
+    row = db.get_mute(guild_id, user_id)
+    if not row or row["expires_at"] != expires_at:
+        return
+    db.clear_mute(guild_id, user_id)
+    guild = bot.get_guild(guild_id)
+    if guild is None or not row["role_id"]:
+        return
+    role = guild.get_role(row["role_id"])
+    if role is None:
+        return
+    member = guild.get_member(user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(user_id)
+        except discord.HTTPException:
             return
-        conn.execute("DELETE FROM timed_mutes WHERE id = ?", (mute_id,))
     try:
         await member.remove_roles(role, reason="Mute expired")
-    except Exception:
+    except discord.HTTPException:
         pass
+
+
+async def set_send_messages(channel, target, value, reason: str | None = None):
+    overwrite = channel.overwrites_for(target)
+    overwrite.send_messages = value
+    if overwrite.is_empty():
+        if target in channel.overwrites:
+            await channel.set_permissions(target, overwrite=None, reason=reason)
+        return
+    await channel.set_permissions(target, overwrite=overwrite, reason=reason)
+
+
+def message_sources(message) -> list:
+    return [message, *getattr(message, "message_snapshots", [])]
+
+
+def all_attachments(message) -> list:
+    return [a for src in message_sources(message) for a in src.attachments]
+
+
+def _embed_texts(embed) -> list[str]:
+    parts = [embed.title, embed.description, embed.url]
+    parts += [getattr(embed.author, "name", None), getattr(embed.author, "url", None)]
+    parts += [getattr(embed.footer, "text", None)]
+    for field in embed.fields:
+        parts += [field.name, field.value]
+    return [p for p in parts if p]
+
+
+def collect_text(message) -> str:
+    parts = []
+    for src in message_sources(message):
+        if src.content:
+            parts.append(src.content)
+        for embed in src.embeds:
+            parts += _embed_texts(embed)
+        for att in src.attachments:
+            parts.append(att.filename)
+            if att.description:
+                parts.append(att.description)
+        for sticker in getattr(src, "stickers", []):
+            parts.append(sticker.name)
+    return "\n".join(parts)
+
+
+def content_text(message) -> str:
+    return "\n".join(src.content for src in message_sources(message) if src.content)

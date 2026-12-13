@@ -6,7 +6,7 @@ from discord.ext import commands
 from datetime import timedelta
 import db
 from checks import moderator_check, administrator_check, slash_mod_check, slash_admin_check
-from utils import parse_duration, format_duration, role_check, auto_unmute as _auto_unmute, error_embed
+from utils import parse_duration, format_duration, role_check, unmute_after, error_embed
 
 
 class Moderation(commands.Cog):
@@ -62,6 +62,7 @@ class Moderation(commands.Cog):
     async def _mute(self, actor, member, duration_str, reason, guild):
         mute_role = self._get_mute_role(guild)
         td = parse_duration(duration_str) if duration_str else None
+        expires_at = int(time.time() + td.total_seconds()) if td else None
 
         if mute_role:
             if mute_role >= guild.me.top_role:
@@ -73,18 +74,9 @@ class Moderation(commands.Cog):
 
             label = format_duration(td) if td else None
 
+            db.set_mute(guild.id, member.id, mute_role.id, expires_at)
             if td:
-                expires_at = int(time.time() + td.total_seconds())
-                with db.get_db() as conn:
-                    conn.execute(
-                        "DELETE FROM timed_mutes WHERE guild_id = ? AND user_id = ?",
-                        (guild.id, member.id)
-                    )
-                    mute_id = conn.execute(
-                        "INSERT INTO timed_mutes (guild_id, user_id, role_id, expires_at) VALUES (?, ?, ?, ?)",
-                        (guild.id, member.id, mute_role.id, expires_at)
-                    ).lastrowid
-                asyncio.create_task(_auto_unmute(mute_id, member, mute_role, td.total_seconds()))
+                asyncio.create_task(unmute_after(self.bot, guild.id, member.id, td.total_seconds(), expires_at))
 
             self.bot.dispatch("mod_action", "mute", actor, member, reason, guild, label)
             msg = f"Muted **{member}**" + (f" for {label}" if label else " permanently") + "."
@@ -99,30 +91,55 @@ class Moderation(commands.Cog):
         except discord.Forbidden:
             return False, "I don't have permission to timeout that member."
         label = format_duration(td)
+        db.set_mute(guild.id, member.id, None, expires_at)
         self.bot.dispatch("mod_action", "mute", actor, member, reason, guild, label)
         return True, f"Timed out **{member}** for {label} (no mute role set)." + (f" Reason: {reason}" if reason else "")
 
     async def _unmute(self, actor, member, guild):
         mute_role = self._get_mute_role(guild)
+        row = db.get_mute(guild.id, member.id)
+        recorded_role = guild.get_role(row["role_id"]) if row and row["role_id"] else None
         actions = []
-        if mute_role and mute_role in member.roles:
+        for role in {r for r in (mute_role, recorded_role) if r is not None}:
+            if role not in member.roles:
+                continue
             try:
-                await member.remove_roles(mute_role, reason="Unmuted")
+                await member.remove_roles(role, reason="Unmuted")
                 actions.append("role removed")
             except discord.Forbidden:
                 return False, "I don't have permission to remove the mute role."
-            with db.get_db() as conn:
-                conn.execute("DELETE FROM timed_mutes WHERE guild_id = ? AND user_id = ?", (guild.id, member.id))
         if member.timed_out_until:
             try:
                 await member.timeout(None)
                 actions.append("timeout cleared")
             except discord.Forbidden:
                 pass
-        if not actions:
+        db.clear_mute(guild.id, member.id)
+        if not actions and not row:
             return False, f"**{member}** doesn't appear to be muted."
         self.bot.dispatch("mod_action", "unmute", actor, member, None, guild)
-        return True, f"Unmuted **{member}** ({', '.join(actions)})."
+        return True, f"Unmuted **{member}** ({', '.join(actions) or 'mute record cleared'})."
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member):
+        row = db.get_mute(member.guild.id, member.id)
+        if not row:
+            return
+        now = time.time()
+        expires_at = row["expires_at"]
+        if expires_at is not None and expires_at <= now:
+            db.clear_mute(member.guild.id, member.id)
+            return
+        try:
+            if row["role_id"]:
+                role = member.guild.get_role(row["role_id"])
+                if role:
+                    await member.add_roles(role, reason="Active mute restored after rejoining")
+            elif expires_at is not None:
+                remaining = min(expires_at - now, timedelta(days=28).total_seconds())
+                await member.timeout(timedelta(seconds=remaining), reason="Active mute restored after rejoining")
+        except discord.HTTPException:
+            pass
 
     async def _softban(self, actor, member, reason, guild):
         if not role_check(actor, member):

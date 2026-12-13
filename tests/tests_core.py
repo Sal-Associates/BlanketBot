@@ -1,6 +1,5 @@
 """
 Tests for pure logic and database functions.
-No Discord connection required.
 """
 import os
 import sys

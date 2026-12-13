@@ -1,7 +1,7 @@
 import discord
 from discord.ext import commands
 import db
-from utils import error_embed
+from utils import error_embed, set_send_messages
 from checks import administrator_check
 
 
@@ -37,7 +37,7 @@ class Lockdown(commands.Cog):
             overwrite = channel.overwrites_for(everyone)
             db.save_permission_snapshot(ctx.guild.id, channel.id, "lockdown", overwrite.send_messages)
             try:
-                await channel.set_permissions(everyone, send_messages=False, reason=f"Lockdown: {reason or 'No reason'}")
+                await set_send_messages(channel, everyone, False, reason=f"Lockdown: {reason or 'No reason'}")
                 locked.append(channel.mention)
             except discord.HTTPException:
                 failed.append(channel.mention)
@@ -67,7 +67,7 @@ class Lockdown(commands.Cog):
                 continue
             restore = db.pop_permission_snapshot(ctx.guild.id, channel.id, "lockdown")
             try:
-                await channel.set_permissions(everyone, send_messages=restore, reason=f"Lockdown lifted: {reason or 'No reason'}")
+                await set_send_messages(channel, everyone, restore, reason=f"Lockdown lifted: {reason or 'No reason'}")
                 unlocked.append(channel.mention)
             except discord.HTTPException:
                 failed.append(channel.mention)

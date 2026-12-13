@@ -6,6 +6,7 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 import db
+from utils import error_embed, unmute_after
 
 load_dotenv()
 
@@ -17,51 +18,30 @@ intents.moderation = True
 bot = commands.Bot(command_prefix="?", intents=intents, help_command=None)
 
 
+_mutes_restored = False
+
+
 @bot.event
 async def on_ready():
+    global _mutes_restored
     await bot.tree.sync()
-    await _restore_timed_mutes()
+    if not _mutes_restored:
+        _mutes_restored = True
+        await _restore_mutes()
     print(f"logged in as {bot.user} ({bot.user.id})")
 
 
-async def _restore_timed_mutes():
+async def _restore_mutes():
     now = time.time()
-    with db.get_db() as conn:
-        rows = conn.execute("SELECT * FROM timed_mutes").fetchall()
-
-    for row in rows:
-        guild = bot.get_guild(row["guild_id"])
-        if not guild:
+    for row in db.all_mutes():
+        expires_at = row["expires_at"]
+        if expires_at is None:
             continue
-        role = guild.get_role(row["role_id"])
-        if not role:
-            with db.get_db() as conn:
-                conn.execute("DELETE FROM timed_mutes WHERE id = ?", (row["id"],))
-            continue
-        member = guild.get_member(row["user_id"])
-        if member is None:
-            try:
-                member = await guild.fetch_member(row["user_id"])
-            except discord.NotFound:
-                with db.get_db() as conn:
-                    conn.execute("DELETE FROM timed_mutes WHERE id = ?", (row["id"],))
-                continue
-            except discord.HTTPException:
-                continue
-        delay = row["expires_at"] - now
+        delay = expires_at - now
         if delay <= 0:
-            if role in member.roles:
-                try:
-                    await member.remove_roles(role, reason="Mute expired (bot restart)")
-                except discord.HTTPException:
-                    pass
-            with db.get_db() as conn:
-                conn.execute("DELETE FROM timed_mutes WHERE id = ?", (row["id"],))
-        else:
-            asyncio.create_task(_auto_unmute(row["id"], member, role, delay))
-
-
-from utils import auto_unmute as _auto_unmute, error_embed
+            await unmute_after(bot, row["guild_id"], row["user_id"], 0, expires_at)
+        elif row["role_id"]:
+            asyncio.create_task(unmute_after(bot, row["guild_id"], row["user_id"], delay, expires_at))
 
 
 @bot.tree.error

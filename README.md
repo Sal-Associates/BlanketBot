@@ -83,7 +83,7 @@ Admin commands are prefix-only.
 | `?ban @user\|<user_id> [reason]` | Ban a member, or any user by ID including users who have left. Deletes the last 12 hours of their messages and sends them a DM with the reason. |
 | `?unban <user_id> [reason]` | Unban a user by ID |
 | `?softban @user [reason]` | Ban + immediately unban (deletes 7 days of messages) |
-| `?mute @user [duration] [reason]` | Mute using the mute role. Duration is optional. Timed mutes survive bot restarts. Without a mute role, a duration is required and a Discord timeout is used. |
+| `?mute @user [duration] [reason]` | Mute using the mute role. Duration is optional. Mutes are stored in the database, so they survive bot restarts and are reapplied if the member leaves and rejoins. Muting again replaces the previous mute, which lets you upgrade a timed mute to a permanent one. Without a mute role, a duration is required and a Discord timeout is used. |
 | `?unmute @user` | Remove mute role (and clear timeout if present) |
 | `?warn @user <reason>` | Issue a warning |
 | `?warndel <#id>` | Delete a warning by its ID |
@@ -233,6 +233,18 @@ Automod is disabled by default. Enable it with `?automod on`. Members with a mod
 
 Links are allowed by default. Add domains to the blacklist to block them. The whitelist exempts a domain from the blacklist. Invite blocking is separate and does not depend on the blacklist.
 
+**What automod scans:** the message text, embed titles, descriptions, fields, footers and URLs, attachment file names and descriptions, sticker names, and the same fields of forwarded messages. Edited messages are scanned again with every check except spam. Embeds that Discord adds after posting (link previews) are scanned when they appear.
+
+**How text is compared:** before matching, text is normalized. Zero-width and other invisible characters are removed, accents and combining marks are stripped, case is folded, and lookalike characters from other scripts (for example Cyrillic `а` or fullwidth `ｄ`) are mapped to their Latin equivalents. The lookalike table is generated from the Unicode confusables data by `scripts/gen_confusables.py`.
+
+**Banned words:** `contains` words also match when spaces or punctuation are inserted (`b a d w o r d`). To limit false positives, words shorter than 4 characters only match across spaces when every letter is separated by a single space. `exact` words match whole words, including spaced-out single letters.
+
+**Leetspeak:** digits and symbols are read as letters (`0 3 4 5 7 8 9 @ $` and `1 ! |` for `i` or `l`, `+` for `t`) so `b4dw0rd`, `$p@m` and `sh!t` match. To avoid false positives this only happens inside a word that contains real letters, and only when the substitutions do not outnumber the letters (short words of up to 4 characters are exempt). Plain numbers are untouched, so `455` is not `ass` and `5 hits` is not `shit`. The characters `!`, `|` and `+` only count inside a word, so `lol!!!` is not `loli`. Where a character could be either letter, both readings are tried. Digits in a banned word you add are taken literally. Not covered: multi-character substitutions (`|<`, `\/\/`, `ph`), the digits `2` and `6`, and words written entirely in symbols such as `@$$`. Hash-like strings can occasionally trip very short `contains` words.
+
+**Links and invites:** URLs are parsed rather than pattern-matched, so ports (`discord.gg:443`), trailing dots, backslashes, percent-encoding (`%64iscord.gg`), user-info tricks (`youtube.com@evil.com`), scheme variants and bracket obfuscation (`discord[.]gg`) all resolve to the real host. Entries match the host and its subdomains, so `evil.com/youtube.com` is not treated as `youtube.com`. Invite blocking covers Discord invites and Telegram links.
+
+**Blacklist and whitelist conflicts:** the more specific entry wins (`evil.com/safe` on the whitelist overrides `evil.com` on the blacklist, and the reverse). On a tie the blacklist wins. Adding a domain that is already on the other list is rejected.
+
 Removed messages get a generic notice. The matched word is not shown to the user.
 
 ---
@@ -248,13 +260,13 @@ Removed messages get a generic notice. The matched word is not shown to the user
 | `?lockdown channel remove #channel` | Remove a channel from the lockdown list |
 | `?lockdown channel list` | List all lockdown channels |
 
-The previous permission state is saved when a channel is locked and restored on unlock. Locking a channel that is already locked does not overwrite the saved state.
+The previous permission state is saved when a channel is locked and restored on unlock. Locking a channel that is already locked does not overwrite the saved state. Only the send messages permission is changed, so other overwrites on the channel, including hidden channels (view channel denied for @everyone), are left untouched.
 
 ---
 
 ## Scam Image Detection
 
-Every image attachment from a non-bot user is downloaded and scanned with Tesseract OCR. The recognized text is compared against a list of scam keywords using fuzzy matching. When enough keywords match, the bot:
+Every image from a non-bot user is downloaded and scanned with Tesseract OCR. Sources are image attachments, images in forwarded messages, image links in the message text, and images in embeds (including link previews, which are scanned when Discord adds them or the message is edited). Up to 8 images are scanned per message. A corrupt or unreadable image is skipped and the remaining images are still scanned. The recognized text is compared against a list of scam keywords using fuzzy matching. When enough keywords match, the bot:
 
 1. Times the user out for 60 seconds
 2. Forwards the original message to the log channel
@@ -265,11 +277,15 @@ Images from detected scam messages are hashed with SHA-256 and saved to `scam_ha
 
 Scam detection needs no configuration. Alerts go to the server's log channel.
 
+Images that are linked rather than attached are fetched by the bot, so the fetcher is restricted: only `http` and `https` on ports 80 and 443, no embedded credentials, and every address a name resolves to must be public. Loopback, private, link-local and other internal ranges are refused, including legacy forms such as `127.1` and `2130706433`, and the check is repeated on each redirect (at most 3). Responses must be images and are limited to 8 MB.
+
 ---
 
 ## Logging
 
-The log channel receives mod action cases, member joins and leaves, message edits and message deletions. Deleted messages that contained images are logged with the images attached. Image bytes are cached in memory for the 500 most recent image messages, so images from before a bot restart cannot be recovered.
+The log channel receives mod action cases, member joins and leaves, message edits and message deletions. Deleted messages are logged with their attachments re-uploaded, including non-image files and files from forwarded messages. Files are cached in memory (up to 8 MB each, 128 MB in total, 500 messages), so attachments from before a bot restart cannot be recovered. Attachments that are too large or could not be downloaded are still listed by name and size, marked "not saved".
+
+Long messages are never dropped from the log. Text that does not fit in an embed is clipped and the full text is attached as a file (`message.txt`, or `before.txt` and `after.txt` for edits). If an upload fails, the entry is posted without the files.
 
 ---
 

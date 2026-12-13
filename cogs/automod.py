@@ -3,7 +3,8 @@ import discord
 from discord.ext import commands
 import db
 from checks import _is_mod, administrator_check
-from utils import INVITE_RE, LINK_RE, error_embed
+from textnorm import blocked_link, find_banned, has_invite, parse_entry
+from utils import collect_text, content_text, error_embed
 
 THRESHOLD_RANGES = {
     "caps_threshold":    (50, 100),
@@ -50,42 +51,28 @@ class Automod(commands.Cog):
                     return True
         return False
 
-    def _check_banned_words(self, guild_id: int, content: str) -> str | None:
-        lower = content.lower()
+    def _check_banned_words(self, guild_id: int, text: str) -> str | None:
         with db.get_db() as conn:
             rows = conn.execute(
                 "SELECT word, match_mode FROM banned_words WHERE guild_id = ?", (guild_id,)
             ).fetchall()
-        for row in rows:
-            word = row["word"].lower()
-            if row["match_mode"] == "exact":
-                if word in lower.split():
-                    return f"banned word: `{row['word']}`"
-            else:
-                if word in lower:
-                    return f"banned word: `{row['word']}`"
+        if find_banned(text, [(r["word"], r["match_mode"]) for r in rows]) is not None:
+            return "banned word"
         return None
 
-    def _check_links(self, guild_id: int, content: str) -> str | None:
-        links = LINK_RE.findall(content)
-        if not links:
-            return None
+    def _link_lists(self, guild_id: int) -> tuple[list[str], list[str]]:
         with db.get_db() as conn:
-            blacklist = [r["link"] for r in conn.execute(
-                "SELECT link FROM automod_links WHERE guild_id = ? AND list_type = 'blacklist'", (guild_id,)
-            ).fetchall()]
-            whitelist = [r["link"] for r in conn.execute(
-                "SELECT link FROM automod_links WHERE guild_id = ? AND list_type = 'whitelist'", (guild_id,)
-            ).fetchall()]
-        if not blacklist:
-            return None
-        for link in links:
-            lower = link.lower()
-            if any(w in lower for w in whitelist):
-                continue
-            if any(b in lower for b in blacklist):
-                return "blocked link"
-        return None
+            rows = conn.execute(
+                "SELECT link, list_type FROM automod_links WHERE guild_id = ?", (guild_id,)
+            ).fetchall()
+        return (
+            [r["link"] for r in rows if r["list_type"] == "blacklist"],
+            [r["link"] for r in rows if r["list_type"] == "whitelist"],
+        )
+
+    def _check_links(self, guild_id: int, text: str) -> str | None:
+        blacklist, whitelist = self._link_lists(guild_id)
+        return "blocked link" if blocked_link(text, blacklist, whitelist) else None
 
     def _check_spam(self, guild_id: int, user_id: int, count: int, window: int) -> bool:
         key = (guild_id, user_id)
@@ -100,9 +87,8 @@ class Automod(commands.Cog):
         self._spam_tracker[key] = (hits, first)
         return hits >= count
 
-    @commands.Cog.listener()
-    async def on_message(self, message: discord.Message):
-        if message.author.bot or not message.guild:
+    async def _scan(self, message: discord.Message, check_spam: bool):
+        if not message.guild or message.author.bot:
             return
 
         settings = self._get_settings(message.guild.id)
@@ -111,6 +97,8 @@ class Automod(commands.Cog):
 
         member = message.author
         if not isinstance(member, discord.Member):
+            member = message.guild.get_member(member.id)
+        if member is None:
             return
         if _is_mod(member, message.guild.id):
             return
@@ -119,16 +107,16 @@ class Automod(commands.Cog):
         if self._is_ignored(message.guild.id, message.channel.id, role_ids):
             return
 
-        content = message.content
-        reason = None
+        text = collect_text(message)
+        content = content_text(message)
 
-        reason = self._check_banned_words(message.guild.id, content)
+        reason = self._check_banned_words(message.guild.id, text)
 
-        if not reason and settings["anti_invite"] and INVITE_RE.search(content):
+        if not reason and settings["anti_invite"] and has_invite(text):
             reason = "Discord invite link"
 
         if not reason:
-            reason = self._check_links(message.guild.id, content)
+            reason = self._check_links(message.guild.id, text)
 
         if not reason and settings["anti_mention"]:
             mention_count = len(message.mentions) + len(message.role_mentions)
@@ -142,7 +130,7 @@ class Automod(commands.Cog):
                 if caps_pct >= settings["caps_threshold"]:
                     reason = f"excessive caps ({int(caps_pct)}%)"
 
-        if not reason and settings["anti_spam"]:
+        if not reason and check_spam and settings["anti_spam"]:
             if self._check_spam(message.guild.id, member.id, settings["spam_count"], settings["spam_window"]):
                 reason = "spam"
 
@@ -159,6 +147,80 @@ class Automod(commands.Cog):
                 )
             except discord.HTTPException:
                 pass
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        await self._scan(message, check_spam=True)
+
+    @commands.Cog.listener()
+    async def on_message_edit(self, before: discord.Message, after: discord.Message):
+        unchanged = (
+            before.content == after.content
+            and [e.to_dict() for e in before.embeds] == [e.to_dict() for e in after.embeds]
+        )
+        if unchanged:
+            return
+        await self._scan(after, check_spam=False)
+
+    @commands.Cog.listener()
+    async def on_raw_message_edit(self, payload: discord.RawMessageUpdateEvent):
+        if payload.cached_message is not None or payload.guild_id is None:
+            return
+        if "content" not in payload.data:
+            return
+        channel = self.bot.get_channel(payload.channel_id)
+        if channel is None or not hasattr(channel, "fetch_message"):
+            return
+        try:
+            message = await channel.fetch_message(payload.message_id)
+        except discord.HTTPException:
+            return
+        await self._scan(message, check_spam=False)
+
+    async def _add_links(self, ctx, links: str, list_type: str, other_type: str):
+        items = [i.strip() for i in links.split(",") if i.strip()]
+        added, skipped = [], []
+        with db.get_db() as conn:
+            rows = conn.execute(
+                "SELECT link, list_type FROM automod_links WHERE guild_id = ?", (ctx.guild.id,)
+            ).fetchall()
+            keys = {
+                list_type: {parse_entry(r["link"]) for r in rows if r["list_type"] == list_type},
+                other_type: {parse_entry(r["link"]) for r in rows if r["list_type"] == other_type},
+            }
+            for item in items:
+                key = parse_entry(item)
+                if key in keys[other_type]:
+                    skipped.append(f"`{item}` is already on the {other_type}, remove it there first")
+                elif key in keys[list_type]:
+                    skipped.append(f"`{item}` is already on the {list_type}")
+                else:
+                    conn.execute(
+                        "INSERT INTO automod_links (guild_id, link, list_type) VALUES (?, ?, ?)",
+                        (ctx.guild.id, item.lower(), list_type)
+                    )
+                    keys[list_type].add(key)
+                    added.append(item)
+        lines = []
+        if added:
+            lines.append(f"✅ Added to {list_type}: " + ", ".join(f"`{i}`" for i in added))
+        lines.extend(f"⚠️ {s}" for s in skipped)
+        await ctx.send("\n".join(lines) or "❌ Provide at least one domain.")
+
+    async def _remove_link(self, ctx, link: str, list_type: str):
+        target = parse_entry(link)
+        with db.get_db() as conn:
+            rows = conn.execute(
+                "SELECT id, link FROM automod_links WHERE guild_id = ? AND list_type = ?",
+                (ctx.guild.id, list_type)
+            ).fetchall()
+            ids = [r["id"] for r in rows if parse_entry(r["link"]) == target]
+            for row_id in ids:
+                conn.execute("DELETE FROM automod_links WHERE id = ?", (row_id,))
+        if ids:
+            await ctx.send(f"✅ Removed `{link}` from the {list_type}.")
+        else:
+            await ctx.send(f"❌ `{link}` is not on the {list_type}.")
 
     _ALLOWED_COLUMNS = frozenset({
         'automod_enabled', 'anti_spam', 'anti_caps',
@@ -327,24 +389,12 @@ class Automod(commands.Cog):
     @automod_blacklist.command(name="add")
     @administrator_check()
     async def blacklist_add(self, ctx, *, links: str):
-        items = [l.strip().lower() for l in links.split(",") if l.strip()]
-        with db.get_db() as conn:
-            for link in items:
-                conn.execute(
-                    "INSERT INTO automod_links (guild_id, link, list_type) VALUES (?, ?, 'blacklist')",
-                    (ctx.guild.id, link)
-                )
-        await ctx.send(f"✅ Blacklisted: {', '.join(f'`{i}`' for i in items)}")
+        await self._add_links(ctx, links, "blacklist", "whitelist")
 
     @automod_blacklist.command(name="remove", aliases=["del"])
     @administrator_check()
     async def blacklist_remove(self, ctx, *, link: str):
-        with db.get_db() as conn:
-            conn.execute(
-                "DELETE FROM automod_links WHERE guild_id = ? AND list_type = 'blacklist' AND link = ?",
-                (ctx.guild.id, link.strip().lower())
-            )
-        await ctx.send(f"✅ Removed `{link}` from blacklist.")
+        await self._remove_link(ctx, link, "blacklist")
 
     @automod_blacklist.command(name="list")
     @administrator_check()
@@ -367,24 +417,12 @@ class Automod(commands.Cog):
     @automod_whitelist.command(name="add")
     @administrator_check()
     async def whitelist_add(self, ctx, *, links: str):
-        items = [l.strip().lower() for l in links.split(",") if l.strip()]
-        with db.get_db() as conn:
-            for link in items:
-                conn.execute(
-                    "INSERT INTO automod_links (guild_id, link, list_type) VALUES (?, ?, 'whitelist')",
-                    (ctx.guild.id, link)
-                )
-        await ctx.send(f"✅ Whitelisted: {', '.join(f'`{i}`' for i in items)}")
+        await self._add_links(ctx, links, "whitelist", "blacklist")
 
     @automod_whitelist.command(name="remove", aliases=["del"])
     @administrator_check()
     async def whitelist_remove(self, ctx, *, link: str):
-        with db.get_db() as conn:
-            conn.execute(
-                "DELETE FROM automod_links WHERE guild_id = ? AND list_type = 'whitelist' AND link = ?",
-                (ctx.guild.id, link.strip().lower())
-            )
-        await ctx.send(f"✅ Removed `{link}` from whitelist.")
+        await self._remove_link(ctx, link, "whitelist")
 
     @automod_whitelist.command(name="list")
     @administrator_check()

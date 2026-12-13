@@ -4,7 +4,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 import db
-from utils import error_embed
+from utils import error_embed, set_send_messages
 from checks import moderator_check, administrator_check, slash_mod_check
 
 
@@ -16,25 +16,25 @@ class Channel(commands.Cog):
         self.bot = bot
 
     async def _lock(self, channel, actor, guild):
-        if not isinstance(channel, discord.TextChannel | discord.Thread):
-            return False, "Can only lock text channels or threads."
+        if not isinstance(channel, discord.TextChannel):
+            return False, "Can only lock text channels."
         everyone = guild.default_role
         overwrite = channel.overwrites_for(everyone)
         db.save_permission_snapshot(guild.id, channel.id, "lock", overwrite.send_messages)
         try:
-            await channel.set_permissions(everyone, send_messages=False)
+            await set_send_messages(channel, everyone, False)
         except discord.Forbidden:
             return False, "I don't have permission to lock that channel."
         self.bot.dispatch("mod_action", "lock", actor, channel, None, guild)
         return True, f"🔒 Locked {channel.mention}."
 
     async def _unlock(self, channel, actor, guild):
-        if not isinstance(channel, discord.TextChannel | discord.Thread):
-            return False, "Can only unlock text channels or threads."
+        if not isinstance(channel, discord.TextChannel):
+            return False, "Can only unlock text channels."
         everyone = guild.default_role
         restore = db.pop_permission_snapshot(guild.id, channel.id, "lock")
         try:
-            await channel.set_permissions(everyone, send_messages=restore)
+            await set_send_messages(channel, everyone, restore)
         except discord.Forbidden:
             return False, "I don't have permission to unlock that channel."
         self.bot.dispatch("mod_action", "unlock", actor, channel, None, guild)

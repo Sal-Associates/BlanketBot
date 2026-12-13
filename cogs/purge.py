@@ -4,7 +4,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from checks import moderator_check, slash_mod_check
-from utils import LINK_RE, INVITE_RE, resolve_member
+from textnorm import extract_urls, has_invite
+from utils import collect_text, resolve_member
 
 MAX_PURGE = 100
 MAX_AGE = timedelta(days=14)
@@ -28,9 +29,9 @@ def _filter_messages(candidates, filter_name, arg, count) -> list[discord.Messag
     if filter_name == "endswith":
         return [m for m in candidates if arg and m.content.endswith(arg)][:count]
     if filter_name == "links":
-        return [m for m in candidates if LINK_RE.search(m.content)][:count]
+        return [m for m in candidates if extract_urls(collect_text(m))][:count]
     if filter_name == "invites":
-        return [m for m in candidates if INVITE_RE.search(m.content)][:count]
+        return [m for m in candidates if has_invite(collect_text(m))][:count]
     if filter_name == "images":
         return [m for m in candidates if any(
             a.content_type and a.content_type.startswith("image/") for a in m.attachments
@@ -59,7 +60,7 @@ async def _do_purge(bot, channel, skip_id, guild, actor, filter_name, arg, count
     if len(to_delete) == 1:
         await to_delete[0].delete()
     else:
-        await channel.delete_messages(to_delete)
+        await channel.delete_messages(to_delete)  # returns None in discord.py
 
     bot.dispatch("mod_action", "purge", actor, channel,
                  f"Purged {len(to_delete)} messages (filter: {filter_name})", guild)

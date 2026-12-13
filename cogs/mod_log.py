@@ -1,12 +1,23 @@
+import asyncio
 import io
 import os
+from collections import OrderedDict
+
 import aiohttp
 import discord
 from discord.ext import commands
+
 import db
+from utils import all_attachments
 
 _FALLBACK_LOG_CHANNEL = int(os.getenv("LOG_CHANNEL_ID", 0))
-IMAGE_CACHE_MAX = 500
+
+CACHE_MAX_MESSAGES = 500
+CACHE_MAX_BYTES = 128 * 1024 * 1024
+ATTACHMENT_MAX_BYTES = 8 * 1024 * 1024
+DESCRIPTION_MAX = 4000
+FIELD_MAX = 1024
+MAX_FILES = 10
 
 ACTION_COLORS = {
     "kick":             discord.Color.orange(),
@@ -24,10 +35,64 @@ ACTION_COLORS = {
 }
 
 
+
+def _clip(text: str, limit: int) -> tuple[str, bool]:
+    if len(text) <= limit:
+        return text, False
+    return text[: limit - 1] + "\u2026", True
+
+
+def _size(num: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if num < 1024 or unit == "GB":
+            return f"{num:.0f} {unit}" if unit == "B" else f"{num:.1f} {unit}"
+        num /= 1024
+
+
+def _log_text(message: discord.Message) -> str:
+    parts = []
+    if message.content:
+        parts.append(message.content)
+    for snapshot in getattr(message, "message_snapshots", []):
+        parts.append(f"[Forwarded] {snapshot.content}" if snapshot.content else "[Forwarded message]")
+    return "\n\n".join(parts)
+
+
 class ModLog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self._image_cache: dict[int, list[tuple[bytes, str]]] = {}
+        self.session: aiohttp.ClientSession | None = None
+        self._files: OrderedDict[int, list[tuple[bytes, str]]] = OrderedDict()
+        self._cached_bytes = 0
+
+    async def cog_load(self):
+        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
+
+    async def cog_unload(self):
+        if self.session:
+            await self.session.close()
+
+    def _cache_put(self, message_id: int, files: list[tuple[bytes, str]]):
+        self._cache_pop(message_id)
+        self._files[message_id] = files
+        self._cached_bytes += sum(len(data) for data, _ in files)
+        while self._files and (len(self._files) > CACHE_MAX_MESSAGES or self._cached_bytes > CACHE_MAX_BYTES):
+            _, evicted = self._files.popitem(last=False)
+            self._cached_bytes -= sum(len(data) for data, _ in evicted)
+
+    def _cache_pop(self, message_id: int) -> list[tuple[bytes, str]]:
+        files = self._files.pop(message_id, [])
+        self._cached_bytes -= sum(len(data) for data, _ in files)
+        return files
+
+    async def _download(self, attachment: discord.Attachment) -> bytes | None:
+        try:
+            async with self.session.get(attachment.url) as resp:
+                if resp.status != 200:
+                    return None
+                return await resp.read()
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return None
 
     def _log_channel_id(self, guild_id: int) -> int:
         settings = db.get_guild_settings(guild_id)
@@ -40,8 +105,18 @@ class ModLog(commands.Cog):
         if not channel_id:
             return
         channel = guild.get_channel(channel_id)
-        if channel:
+        if channel is None:
+            return
+        try:
             await channel.send(embed=embed, files=files or [])
+        except discord.HTTPException:
+            if not files:
+                return
+            embed.add_field(name="Note", value="Attachments could not be uploaded to this channel.", inline=False)
+            try:
+                await channel.send(embed=embed)
+            except discord.HTTPException:
+                pass
 
     @commands.Cog.listener()
     async def on_mod_action(self, action: str, moderator, target, reason: str | None, guild: discord.Guild, duration: str = None):
@@ -77,20 +152,15 @@ class ModLog(commands.Cog):
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
-        if message.author.bot or not message.guild:
+        if message.author.bot or not message.guild or self.session is None:
             return
-        images = [a for a in message.attachments if a.content_type and a.content_type.startswith("image/")]
-        if not images:
+        attachments = [a for a in all_attachments(message) if a.size <= ATTACHMENT_MAX_BYTES]
+        if not attachments:
             return
-        async with aiohttp.ClientSession() as session:
-            cached = []
-            for att in images:
-                async with session.get(att.url) as resp:
-                    data = await resp.read()
-                cached.append((data, att.filename))
-        if len(self._image_cache) >= IMAGE_CACHE_MAX:
-            del self._image_cache[next(iter(self._image_cache))]
-        self._image_cache[message.id] = cached
+        results = await asyncio.gather(*(self._download(a) for a in attachments))
+        files = [(data, a.filename) for a, data in zip(attachments, results) if data is not None]
+        if files:
+            self._cache_put(message.id, files)
 
     @commands.Cog.listener()
     async def on_member_join(self, member: discord.Member):
@@ -118,32 +188,68 @@ class ModLog(commands.Cog):
     async def on_message_delete(self, message: discord.Message):
         if message.author.bot or not message.guild:
             return
-        cached = self._image_cache.pop(message.id, None)
+        cached = self._cache_pop(message.id)
+        text = _log_text(message)
+        files = []
+        if text.strip():
+            description, clipped = _clip(text, DESCRIPTION_MAX)
+            if clipped:
+                files.append(discord.File(io.BytesIO(text.encode("utf-8")), filename="message.txt"))
+        else:
+            description = "*[no text content]*"
         embed = discord.Embed(
             title="Message deleted",
-            description=message.content or "*[no text content]*",
+            description=description,
             color=discord.Color.dark_red(),
             timestamp=discord.utils.utcnow()
         )
         embed.add_field(name="Author", value=f"{message.author} ({message.author.id})", inline=True)
         embed.add_field(name="Channel", value=message.channel.mention, inline=True)
-        files = [discord.File(io.BytesIO(data), filename=name) for data, name in cached] if cached else []
+
+        budget = message.guild.filesize_limit - sum(f.fp.getbuffer().nbytes for f in files)
+        saved = set()
+        for data, name in cached:
+            if len(files) >= MAX_FILES:
+                break
+            if len(data) <= budget:
+                files.append(discord.File(io.BytesIO(data), filename=name))
+                saved.add((name, len(data)))
+                budget -= len(data)
+
+        attachments = all_attachments(message)
+        if attachments:
+            lines = []
+            for a in attachments:
+                note = "" if (a.filename, a.size) in saved else " (not saved)"
+                lines.append(f"`{a.filename.replace(chr(96), chr(39))}` {_size(a.size)}{note}")
+            value, _ = _clip("\n".join(lines), FIELD_MAX)
+            embed.add_field(name="Attachments", value=value, inline=False)
         await self.post(message.guild, embed, files=files)
 
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message):
-        if before.author.bot or not before.guild or before.content == after.content:
+        if before.author.bot or not before.guild:
+            return
+        old, new = _log_text(before), _log_text(after)
+        if old == new:
             return
         embed = discord.Embed(
             title="Message edited",
             color=discord.Color.blue(),
             timestamp=discord.utils.utcnow()
         )
-        embed.add_field(name="Before", value=before.content or "*empty*", inline=False)
-        embed.add_field(name="After", value=after.content or "*empty*", inline=False)
+        files = []
+        for label, text, filename in (("Before", old, "before.txt"), ("After", new, "after.txt")):
+            if text.strip():
+                value, clipped = _clip(text, FIELD_MAX)
+                if clipped:
+                    files.append(discord.File(io.BytesIO(text.encode("utf-8")), filename=filename))
+            else:
+                value = "*empty*"
+            embed.add_field(name=label, value=value, inline=False)
         embed.add_field(name="Author", value=f"{before.author} ({before.author.id})", inline=True)
         embed.add_field(name="Channel", value=before.channel.mention, inline=True)
-        await self.post(before.guild, embed)
+        await self.post(before.guild, embed, files=files)
 
 
 async def setup(bot):
