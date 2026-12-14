@@ -3,6 +3,7 @@ import hashlib
 import io
 import os
 import traceback
+from collections import OrderedDict
 from datetime import timedelta
 
 import aiohttp
@@ -13,10 +14,20 @@ from PIL import Image
 from discord.ext import commands
 
 import db
+from utils import all_attachments, download_discord_file, is_discord_media_url, message_sources
 
 SCAM_WORDS = "withdraw claim reward casino crypto mrbeast promo special cryptocurrency vip bonus redeem receive coin deleted wallet celebrate register transferred promotion chance money winner successful block explorer deposit".split()
 TRIGGER_LEVEL = 120
 HASH_FILE = os.path.join(os.path.dirname(os.path.abspath(os.getenv("DB_PATH", "bot.db"))), "scam_hashes.txt")
+
+MAX_SOURCES = 8
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+MAX_EMBED_BYTES = 4 * 1024 * 1024
+MAX_MESSAGE_BYTES = 48 * 1024 * 1024
+MAX_PIXELS = 40_000_000
+OCR_CACHE_MAX = 512
+OCR_CONCURRENCY = 2
+DOWNLOAD_CONCURRENCY = 4
 
 known_hashes: set[str] = set()
 
@@ -37,26 +48,77 @@ def _lev_threshold(word: str) -> int:
     return max(0, (len(word) - 4) // 3)
 
 
+def _ocr_sync(data: bytes) -> str:
+    img = Image.open(io.BytesIO(data))
+    if img.width * img.height > MAX_PIXELS:
+        return ""
+    return pytesseract.image_to_string(img).strip()
+
+
+def collect_sources(message) -> list[tuple[tuple, str, int]]:
+    sources, seen, budget = [], set(), MAX_MESSAGE_BYTES
+
+    def add(key, url, limit):
+        nonlocal budget
+        if key in seen or len(sources) >= MAX_SOURCES or limit > budget or not is_discord_media_url(url):
+            return
+        seen.add(key)
+        budget -= limit
+        sources.append((key, url, limit))
+
+    for att in all_attachments(message):
+        if att.content_type and att.content_type.startswith("image/") and att.size <= MAX_ATTACHMENT_BYTES:
+            add(("a", att.id), att.proxy_url, att.size)
+
+    for src in message_sources(message):
+        for embed in src.embeds:
+            for part in (embed.image, embed.thumbnail):
+                proxy = getattr(part, "proxy_url", None)
+                if proxy:
+                    add(("u", proxy), proxy, MAX_EMBED_BYTES)
+    return sources
+
+
 class ScamDetection(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self.session: aiohttp.ClientSession | None = None
+        self._ocr_cache: OrderedDict[str, str] = OrderedDict()
+        self._ocr_slots = asyncio.Semaphore(OCR_CONCURRENCY)
+        self._download_slots = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
 
     async def cog_load(self):
         global known_hashes
         known_hashes = _load_hashes()
+        self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
         print(f"[scam] loaded {len(known_hashes)} known hashes | hash file: {HASH_FILE}")
+
+    async def cog_unload(self):
+        if self.session:
+            await self.session.close()
 
     def _log_channel(self, guild_id):
         settings = db.get_guild_settings(guild_id)
         channel_id = (settings and settings["log_channel"]) or int(os.getenv("LOG_CHANNEL_ID", 0))
         return self.bot.get_channel(channel_id) if channel_id else None
 
-    async def _download_all(self, images) -> list[bytes]:
-        async with aiohttp.ClientSession() as session:
-            async def fetch(att):
-                async with session.get(att.url) as resp:
-                    return await resp.read()
-            return await asyncio.gather(*[fetch(a) for a in images])
+    async def _download_all(self, sources) -> list[bytes]:
+        results = await asyncio.gather(*(
+            download_discord_file(self.session, url, limit, self._download_slots) for _, url, limit in sources
+        ))
+        return [data for data in results if data]
+
+    async def _ocr_text(self, digest: str, data: bytes) -> str:
+        cached = self._ocr_cache.get(digest)
+        if cached is not None:
+            self._ocr_cache.move_to_end(digest)
+            return cached
+        async with self._ocr_slots:
+            text = await asyncio.to_thread(_ocr_sync, data)
+        self._ocr_cache[digest] = text
+        if len(self._ocr_cache) > OCR_CACHE_MAX:
+            self._ocr_cache.popitem(last=False)
+        return text
 
     async def _run_ocr(self, message, image_data: list[bytes]):
         image_hashes, matches, all_text, scam_images = [], {}, "", set()
@@ -71,12 +133,12 @@ class ScamDetection(commands.Cog):
                 return True, embed, i + 1, scam_images
 
             try:
-                text = (await asyncio.to_thread(pytesseract.image_to_string, Image.open(io.BytesIO(data)))).strip()
-            except pytesseract.TesseractError:
-                continue
-            except OSError:
+                text = await self._ocr_text(h, data)
+            except pytesseract.TesseractNotFoundError:
                 print("[scam] tesseract-ocr not installed")
-                return False, None, i + 1, scam_images
+                return False, None, len(image_data), set()
+            except Exception:
+                continue
             if not text: continue
 
             all_text += text + " "
@@ -111,8 +173,9 @@ class ScamDetection(commands.Cog):
             h = hashlib.sha256(data).hexdigest()
             if h in known_hashes: continue
             try:
-                text = (await asyncio.to_thread(pytesseract.image_to_string, Image.open(io.BytesIO(data)))).strip()
-            except: continue
+                text = await self._ocr_text(h, data)
+            except Exception:
+                continue
             if not text: continue
             img_matches = {}
             for sw in SCAM_WORDS:
@@ -122,19 +185,23 @@ class ScamDetection(commands.Cog):
                 scam_images.add(h)
         _save_hashes({h for h in scam_images if h not in known_hashes})
 
-    @commands.Cog.listener()
-    async def on_message(self, message):
+    async def _scan(self, message, skip_keys=frozenset()):
         try:
-            if message.author.bot: return
-            images = [a for a in message.attachments if a.content_type and a.content_type.startswith("image/")]
-            if not images: return
+            if message.author.bot or not message.guild: return
+            sources = [s for s in collect_sources(message) if s[0] not in skip_keys]
+            if not sources: return
 
-            image_data = await self._download_all(images)
+            image_data = await self._download_all(sources)
+            if not image_data: return
             is_scam, embed, processed_count, scam_images = await self._run_ocr(message, image_data)
             if not is_scam: return
 
-            try: await message.author.timeout(timedelta(seconds=60), reason="Blocking scam")
-            except: pass
+            member = message.author
+            if not isinstance(member, discord.Member):
+                member = message.guild.get_member(member.id)
+            if member is not None:
+                try: await member.timeout(timedelta(seconds=60), reason="Blocking scam")
+                except: pass
 
             log_channel = self._log_channel(message.guild.id)
 
@@ -154,6 +221,14 @@ class ScamDetection(commands.Cog):
 
         except Exception:
             print(f"[scam] error:\n{traceback.format_exc()}")
+
+    @commands.Cog.listener()
+    async def on_message(self, message):
+        await self._scan(message)
+
+    @commands.Cog.listener()
+    async def on_message_edit(self, before, after):
+        await self._scan(after, skip_keys={s[0] for s in collect_sources(before)})
 
 
 async def setup(bot):

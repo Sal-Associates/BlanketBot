@@ -68,6 +68,13 @@ def init_db():
                 role_id    INTEGER NOT NULL,
                 expires_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS mutes (
+                guild_id   INTEGER NOT NULL,
+                user_id    INTEGER NOT NULL,
+                role_id    INTEGER,
+                expires_at INTEGER,
+                PRIMARY KEY (guild_id, user_id)
+            );
             CREATE TABLE IF NOT EXISTS permission_snapshots (
                 guild_id      INTEGER NOT NULL,
                 channel_id    INTEGER NOT NULL,
@@ -117,6 +124,32 @@ def init_db():
                 conn.execute(sql)
             except Exception:
                 pass
+        conn.execute(
+            "INSERT OR IGNORE INTO mutes (guild_id, user_id, role_id, expires_at) "
+            "SELECT guild_id, user_id, role_id, expires_at FROM timed_mutes"
+        )
+        conn.execute("DELETE FROM timed_mutes")
+
+def set_mute(guild_id: int, user_id: int, role_id: int | None, expires_at: int | None):
+    with get_db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO mutes (guild_id, user_id, role_id, expires_at) VALUES (?, ?, ?, ?)",
+            (guild_id, user_id, role_id, expires_at)
+        )
+
+def get_mute(guild_id: int, user_id: int) -> sqlite3.Row | None:
+    with get_db() as conn:
+        return conn.execute(
+            "SELECT * FROM mutes WHERE guild_id = ? AND user_id = ?", (guild_id, user_id)
+        ).fetchone()
+
+def clear_mute(guild_id: int, user_id: int):
+    with get_db() as conn:
+        conn.execute("DELETE FROM mutes WHERE guild_id = ? AND user_id = ?", (guild_id, user_id))
+
+def all_mutes() -> list[sqlite3.Row]:
+    with get_db() as conn:
+        return conn.execute("SELECT * FROM mutes").fetchall()
 
 def next_case_number(conn: sqlite3.Connection, guild_id: int) -> int:
     """Atomically increment and return the next case number for a guild."""
