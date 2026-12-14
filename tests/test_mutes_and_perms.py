@@ -270,3 +270,42 @@ class TestMuteLifecycle:
         member.guild = _guild(_Role(10))
         asyncio.run(cog.on_member_join(member))
         member.add_roles.assert_not_awaited()
+
+
+class TestPollsAndLimits:
+    def test_poll_question_and_answers_are_scanned(self):
+        message = _src(content="hi")
+        message.message_snapshots = []
+        message.poll = SimpleNamespace(question="slur question", answers=[SimpleNamespace(text="slur answer"), SimpleNamespace(text=None)])
+        text = utils.collect_text(message)
+        assert "slur question" in text and "slur answer" in text
+
+    def test_scanned_text_is_capped(self):
+        message = _src(content="x" * 40000)
+        message.message_snapshots = []
+        assert len(utils.collect_text(message)) == utils.MAX_SCAN_CHARS
+
+
+class TestDiscordMediaHosts:
+    @pytest.mark.parametrize("url", [
+        "https://cdn.discordapp.com/attachments/1/2/a.png?ex=1&is=2&hm=3",
+        "https://media.discordapp.net/attachments/1/2/a.png",
+        "https://images-ext-1.discordapp.net/external/x/a.png",
+    ])
+    def test_discord_hosts_allowed(self, url):
+        assert utils.is_discord_media_url(url)
+
+    @pytest.mark.parametrize("url", [
+        "http://cdn.discordapp.com/a.png", "https://discordapp.net.evil.com/a.png", "https://evil.com/cdn.discordapp.com/a.png",
+        "https://cdn.discordapp.com.evil.com/a", "https://cdn.discordapp.com@evil.com/a", "https://cdn.discordapp.com:8443/a",
+        "https://evil.com/?u=cdn.discordapp.net", "https://attacker.example/pic.png", "", None,
+    ])
+    def test_everything_else_refused(self, url):
+        assert not utils.is_discord_media_url(url)
+
+    def test_other_hosts_are_never_contacted(self):
+        class Exploding:
+            def get(self, *a, **k):
+                raise AssertionError("must not contact the network")
+
+        assert asyncio.run(utils.download_discord_file(Exploding(), "https://attacker.example/pic.png", 1000)) is None

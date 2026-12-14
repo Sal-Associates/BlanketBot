@@ -1,3 +1,4 @@
+import fnmatch
 import re
 import unicodedata
 from dataclasses import dataclass
@@ -7,18 +8,26 @@ from urllib.parse import unquote
 from confusables_data import CONFUSABLES
 
 SQUASH_MIN_LEN = 4
+MAX_HOST_LEN = 253
+MAX_LABEL_LEN = 63
+MAX_PATH_LEN = 2048
+MAX_WILDCARDS = 4
+MIN_KEYWORD_LEN = 3
+MIN_GLOB_LITERALS = 3
 
 _BLANK_CHARS = frozenset("\u2800\u3164\u115f\u1160\uffa0\u180e")
 _WORD_RE = re.compile(r"[^\W_]+")
+_ASCII_CONTROL = {c: (" " if chr(c) in "\t\n\r\x0b\x0c" else None) for c in (*range(32), 127)}
+_NON_ASCII_RUN = re.compile(r"[^\x00-\x7f]+")
 
 
-def _strip_invisible(text: str) -> str:
+def _strip_invisible_run(run: str) -> str:
     out = []
-    for ch in text:
+    for ch in run:
         cat = unicodedata.category(ch)
         if cat == "Cf" or ch in _BLANK_CHARS:
             continue
-        if cat in ("Zs", "Zl", "Zp") or ch in "\t\n\r\x0b\x0c":
+        if cat in ("Zs", "Zl", "Zp"):
             out.append(" ")
         elif cat == "Cc":
             continue
@@ -27,7 +36,16 @@ def _strip_invisible(text: str) -> str:
     return "".join(out)
 
 
+def _strip_invisible(text: str) -> str:
+    text = text.translate(_ASCII_CONTROL)
+    if text.isascii():
+        return text
+    return _NON_ASCII_RUN.sub(lambda m: _strip_invisible_run(m.group()), text)
+
+
 def _drop_marks(text: str) -> str:
+    if text.isascii():
+        return text
     return "".join(
         c for c in unicodedata.normalize("NFKD", text)
         if unicodedata.category(c) not in ("Mn", "Me")
@@ -36,14 +54,27 @@ def _drop_marks(text: str) -> str:
 
 def _fold(text: str, table: dict) -> str:
     s = _drop_marks(_strip_invisible(text))
-    if table:
+    if table and not s.isascii():
         s = "".join(table.get(c, c) for c in s)
     s = _drop_marks(s.casefold())
     return re.sub(r"\s+", " ", s).strip()
 
 
+@lru_cache(maxsize=65536)
+def _norm_char(ch: str) -> str:
+    s = _drop_marks(_strip_invisible_run(ch))
+    s = "".join(CONFUSABLES.get(c, c) for c in s)
+    return _drop_marks(s.casefold())
+
+
+@lru_cache(maxsize=512)
 def normalize_text(text: str) -> str:
-    return _fold(text, CONFUSABLES)
+    text = text.translate(_ASCII_CONTROL)
+    if text.isascii():
+        s = text.casefold()
+    else:
+        s = "".join(c.casefold() if c < "\x80" else _norm_char(c) for c in text)
+    return re.sub(r"\s+", " ", s).strip()
 
 
 def _merged_runs(words: list[str]) -> list[str]:
@@ -161,19 +192,39 @@ _URL_CHAR_MAP = str.maketrans({
 _OBFUSCATED_DOT = re.compile(r"\s*[\(\[\{<]\s*(?:\.|dot)\s*[\)\]\}>]\s*")
 _SPOKEN_DOT = re.compile(r"(?<=[a-z0-9])\s+dot\s+(?=[a-z0-9])")
 _DOT_SPACES = re.compile(r"\s*\.\s*")
-_URL_RE = re.compile(
-    r"(?:[a-z][a-z0-9+.\-]*:)?/{0,3}"
-    r"(?:[^\s/?#@<>\"'`]*@)?"
-    r"(?P<host>[a-z0-9\-]+(?:\.[a-z0-9\-]+)+)\.?"
-    r"(?::\d{1,5})?"
-    r"(?P<path>[/?#][^\s<>\"'`]*)?"
-)
+_HOST_RE = re.compile(r"(?<![a-z0-9\-.])[a-z0-9\-]++(?:\.[a-z0-9\-]++)++")
+_PORT_RE = re.compile(r":[0-9]{1,5}(?![0-9])")
+_PATH_RE = re.compile(r"[^\s<>\"'`|()\[\]{}*,;]*")
+_QUERY_START = re.compile(r"[?#]")
+_SCHEME_RE = re.compile(r"(?:[a-z][a-z0-9+.\-]{0,15}:/{1,3}|(?:https?|hxxps?|ftps?):/{0,3})")
 
 
 @dataclass(frozen=True)
 class Url:
     host: str
-    path: str
+    path: str = ""
+
+    @property
+    def route(self) -> str:
+        m = _QUERY_START.search(self.path)
+        return self.path[: m.start()] if m else self.path
+
+
+def _resolve_path(path: str) -> str:
+    if not path:
+        return ""
+    m = _QUERY_START.search(path)
+    base, tail = (path[: m.start()], path[m.start():]) if m else (path, "")
+    segments = []
+    for seg in base.split("/"):
+        if seg in ("", "."):
+            continue
+        if seg == "..":
+            if segments:
+                segments.pop()
+            continue
+        segments.append(seg)
+    return "/" + "/".join(segments) + tail
 
 
 def _prepare_urls(text: str) -> str:
@@ -189,11 +240,33 @@ def _prepare_urls(text: str) -> str:
     return _DOT_SPACES.sub(".", s)
 
 
-def extract_urls(text: str) -> list[Url]:
-    urls = []
-    for m in _URL_RE.finditer(_prepare_urls(text)):
-        urls.append(Url(m.group("host").strip("."), m.group("path") or ""))
-    return urls
+@lru_cache(maxsize=256)
+def extract_urls(text: str) -> tuple[Url, ...]:
+    s = _prepare_urls(text)
+    n, pos, urls = len(s), 0, []
+    while True:
+        m = _HOST_RE.search(s, pos)
+        if m is None:
+            break
+        host, end = m.group(), m.end()
+        pos = end
+        if end < n and s[end] == "@":
+            continue
+        if s.startswith(".", end):
+            end += 1
+        port = _PORT_RE.match(s, end)
+        if port:
+            end = port.end()
+        path = ""
+        if end < n and s[end] in "/?#":
+            raw = _PATH_RE.match(s, end)
+            end = raw.end()
+            path = _resolve_path(raw.group()[:MAX_PATH_LEN])
+        pos = end
+        if len(host) > MAX_HOST_LEN or any(len(label) > MAX_LABEL_LEN for label in host.split(".")):
+            continue
+        urls.append(Url(host, path))
+    return tuple(urls)
 
 
 _INVITE_HOSTS = {
@@ -217,41 +290,96 @@ def _host_is(url_host: str, host: str) -> bool:
 
 def has_invite(text: str) -> bool:
     for url in extract_urls(text):
+        route = url.route
         for host, prefix in _INVITE_HOSTS.items():
             if not _host_is(url.host, host):
                 continue
             if prefix is None:
-                if url.path.strip("/"):
+                if route.strip("/"):
                     return True
-            elif url.path.startswith(prefix):
+            elif route == prefix or route.startswith(prefix + "/"):
                 return True
     return False
 
 
-def parse_entry(entry: str) -> tuple[str, str]:
-    urls = extract_urls(entry)
-    if urls:
-        return urls[0].host, urls[0].path
-    s = normalize_text(entry).strip("/ ")
-    host, _, rest = s.partition("/")
-    return host, ("/" + rest if rest else "")
+@dataclass(frozen=True)
+class Entry:
+    kind: str
+    host: str
+    path: str = ""
 
 
-def _match_rank(url: Url, host: str, path: str):
-    if not host or not _host_is(url.host, host):
+@lru_cache(maxsize=2048)
+def parse_entry(entry: str) -> Entry:
+    s = _prepare_urls(entry)
+    m = _SCHEME_RE.match(s)
+    if m:
+        s = s[m.end():]
+    cut = len(s)
+    for ch in "/?#":
+        i = s.find(ch)
+        if i != -1 and i < cut:
+            cut = i
+    host, rest = s[:cut], s[cut:]
+    host = host.rpartition("@")[2]
+    head, sep, port = host.rpartition(":")
+    if sep and port.isdigit():
+        host = head
+    path = Url("", _resolve_path(rest[:MAX_PATH_LEN])).route
+    if "*" in host:
+        return Entry("glob", host, path)
+    if host.startswith("."):
+        return Entry("suffix", host.strip("."), path)
+    host = host.strip(".")
+    return Entry("domain" if "." in host else "keyword", host, path)
+
+
+def validate_entry(entry: str) -> str | None:
+    parsed = parse_entry(entry)
+    if not parsed.host:
+        return "enter a domain, a .tld, a keyword or a * pattern"
+    if len(parsed.host) > MAX_HOST_LEN:
+        return "entry is too long"
+    if parsed.kind == "glob":
+        if parsed.host.count("*") > MAX_WILDCARDS:
+            return f"use at most {MAX_WILDCARDS} wildcards"
+        if len(parsed.host.replace("*", "")) < MIN_GLOB_LITERALS:
+            return f"wildcard patterns need at least {MIN_GLOB_LITERALS} literal characters"
+    if parsed.kind == "keyword" and len(parsed.host) < MIN_KEYWORD_LEN:
+        return f"keywords need at least {MIN_KEYWORD_LEN} characters"
+    return None
+
+
+def _path_ok(url: Url, path: str) -> bool:
+    if not path:
+        return True
+    prefix = path.rstrip("/")
+    route = url.route
+    if not route.startswith(prefix):
+        return False
+    tail = route[len(prefix):]
+    return not tail or tail.startswith("/")
+
+
+def _match_rank(url: Url, entry: Entry):
+    if not entry.host or not _path_ok(url, entry.path):
         return None
-    if path:
-        p = path.rstrip("/")
-        if not url.path.startswith(p):
-            return None
-        tail = url.path[len(p):]
-        if tail and tail[0] not in "/?#":
-            return None
-    return (host.count(".") + 1, len(path))
+    if entry.kind == "domain":
+        if _host_is(url.host, entry.host):
+            return (4, entry.host.count(".") + 1, len(entry.path))
+    elif entry.kind == "suffix":
+        if url.host.endswith("." + entry.host):
+            return (3, entry.host.count(".") + 1, len(entry.path))
+    elif entry.kind == "glob":
+        if fnmatch.fnmatchcase(url.host, entry.host):
+            return (2, len(entry.host.replace("*", "")), len(entry.path))
+    elif entry.host in url.host:
+        return (1, len(entry.host), len(entry.path))
+    return None
 
 
 def _best_rank(url: Url, entries):
-    ranks = [r for r in (_match_rank(url, h, p) for h, p in entries) if r is not None]
+    ranks = [r for r in (_match_rank(url, e) for e in entries) if r is not None]
     return max(ranks) if ranks else None
 
 

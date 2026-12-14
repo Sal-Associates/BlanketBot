@@ -2,11 +2,9 @@ import asyncio
 import hashlib
 import io
 import os
-import re
 import traceback
 from collections import OrderedDict
 from datetime import timedelta
-from urllib.parse import urlsplit
 
 import aiohttp
 import discord
@@ -16,19 +14,20 @@ from PIL import Image
 from discord.ext import commands
 
 import db
-from safefetch import SafeFetcher
-from utils import all_attachments, message_sources
+from utils import all_attachments, download_discord_file, is_discord_media_url, message_sources
 
 SCAM_WORDS = "withdraw claim reward casino crypto mrbeast promo special cryptocurrency vip bonus redeem receive coin deleted wallet celebrate register transferred promotion chance money winner successful block explorer deposit".split()
 TRIGGER_LEVEL = 120
 HASH_FILE = os.path.join(os.path.dirname(os.path.abspath(os.getenv("DB_PATH", "bot.db"))), "scam_hashes.txt")
 
-IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff")
-URL_RE = re.compile(r"https?://[^\s<>\"'`)\]]+", re.IGNORECASE)
 MAX_SOURCES = 8
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
+MAX_EMBED_BYTES = 4 * 1024 * 1024
+MAX_MESSAGE_BYTES = 48 * 1024 * 1024
 MAX_PIXELS = 40_000_000
 OCR_CACHE_MAX = 512
+OCR_CONCURRENCY = 2
+DOWNLOAD_CONCURRENCY = 4
 
 known_hashes: set[str] = set()
 
@@ -56,40 +55,27 @@ def _ocr_sync(data: bytes) -> str:
     return pytesseract.image_to_string(img).strip()
 
 
-def _is_image_url(url: str) -> bool:
-    parts = urlsplit(url)
-    host = (parts.hostname or "").lower()
-    if host == "cdn.discordapp.com" or host.endswith(".discordapp.net"):
-        return True
-    return parts.path.lower().endswith(IMAGE_EXTENSIONS)
+def collect_sources(message) -> list[tuple[tuple, str, int]]:
+    sources, seen, budget = [], set(), MAX_MESSAGE_BYTES
 
-
-def collect_sources(message) -> list[tuple[tuple, str, object]]:
-    sources, seen = [], set()
-
-    def add(key, kind, ref):
-        if key not in seen and len(sources) < MAX_SOURCES:
-            seen.add(key)
-            sources.append((key, kind, ref))
+    def add(key, url, limit):
+        nonlocal budget
+        if key in seen or len(sources) >= MAX_SOURCES or limit > budget or not is_discord_media_url(url):
+            return
+        seen.add(key)
+        budget -= limit
+        sources.append((key, url, limit))
 
     for att in all_attachments(message):
         if att.content_type and att.content_type.startswith("image/") and att.size <= MAX_ATTACHMENT_BYTES:
-            add(("a", att.id), "attachment", att)
+            add(("a", att.id), att.proxy_url, att.size)
 
     for src in message_sources(message):
-        text_urls = set()
-        for url in URL_RE.findall(src.content or ""):
-            url = url.rstrip(".,;:!?")
-            text_urls.add(url)
-            if _is_image_url(url):
-                add(("u", url), "url", url)
         for embed in src.embeds:
-            if embed.url and embed.url in text_urls and _is_image_url(embed.url):
-                continue
             for part in (embed.image, embed.thumbnail):
-                proxy = getattr(part, "url", None)
+                proxy = getattr(part, "proxy_url", None)
                 if proxy:
-                    add(("u", proxy), "url", proxy)
+                    add(("u", proxy), proxy, MAX_EMBED_BYTES)
     return sources
 
 
@@ -97,41 +83,29 @@ class ScamDetection(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.session: aiohttp.ClientSession | None = None
-        self.fetcher: SafeFetcher | None = None
         self._ocr_cache: OrderedDict[str, str] = OrderedDict()
+        self._ocr_slots = asyncio.Semaphore(OCR_CONCURRENCY)
+        self._download_slots = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
 
     async def cog_load(self):
         global known_hashes
         known_hashes = _load_hashes()
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
-        self.fetcher = SafeFetcher()
-        await self.fetcher.start()
         print(f"[scam] loaded {len(known_hashes)} known hashes | hash file: {HASH_FILE}")
 
     async def cog_unload(self):
         if self.session:
             await self.session.close()
-        if self.fetcher:
-            await self.fetcher.close()
 
     def _log_channel(self, guild_id):
         settings = db.get_guild_settings(guild_id)
         channel_id = (settings and settings["log_channel"]) or int(os.getenv("LOG_CHANNEL_ID", 0))
         return self.bot.get_channel(channel_id) if channel_id else None
 
-    async def _fetch_source(self, kind: str, ref) -> bytes | None:
-        if kind == "url":
-            return await self.fetcher.fetch_image(ref)
-        try:
-            async with self.session.get(ref.url) as resp:
-                if resp.status != 200:
-                    return None
-                return await resp.read()
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            return None
-
     async def _download_all(self, sources) -> list[bytes]:
-        results = await asyncio.gather(*(self._fetch_source(kind, ref) for _, kind, ref in sources))
+        results = await asyncio.gather(*(
+            download_discord_file(self.session, url, limit, self._download_slots) for _, url, limit in sources
+        ))
         return [data for data in results if data]
 
     async def _ocr_text(self, digest: str, data: bytes) -> str:
@@ -139,7 +113,8 @@ class ScamDetection(commands.Cog):
         if cached is not None:
             self._ocr_cache.move_to_end(digest)
             return cached
-        text = await asyncio.to_thread(_ocr_sync, data)
+        async with self._ocr_slots:
+            text = await asyncio.to_thread(_ocr_sync, data)
         self._ocr_cache[digest] = text
         if len(self._ocr_cache) > OCR_CACHE_MAX:
             self._ocr_cache.popitem(last=False)

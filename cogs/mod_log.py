@@ -8,13 +8,15 @@ import discord
 from discord.ext import commands
 
 import db
-from utils import all_attachments
+from utils import all_attachments, download_discord_file, poll_texts
 
 _FALLBACK_LOG_CHANNEL = int(os.getenv("LOG_CHANNEL_ID", 0))
 
 CACHE_MAX_MESSAGES = 500
 CACHE_MAX_BYTES = 128 * 1024 * 1024
 ATTACHMENT_MAX_BYTES = 8 * 1024 * 1024
+MESSAGE_MAX_BYTES = 24 * 1024 * 1024
+DOWNLOAD_CONCURRENCY = 4
 DESCRIPTION_MAX = 4000
 FIELD_MAX = 1024
 MAX_FILES = 10
@@ -55,6 +57,9 @@ def _log_text(message: discord.Message) -> str:
         parts.append(message.content)
     for snapshot in getattr(message, "message_snapshots", []):
         parts.append(f"[Forwarded] {snapshot.content}" if snapshot.content else "[Forwarded message]")
+    poll = poll_texts(message)
+    if poll:
+        parts.append("[Poll] " + " | ".join(poll))
     return "\n\n".join(parts)
 
 
@@ -64,6 +69,7 @@ class ModLog(commands.Cog):
         self.session: aiohttp.ClientSession | None = None
         self._files: OrderedDict[int, list[tuple[bytes, str]]] = OrderedDict()
         self._cached_bytes = 0
+        self._download_slots = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
 
     async def cog_load(self):
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30))
@@ -86,13 +92,9 @@ class ModLog(commands.Cog):
         return files
 
     async def _download(self, attachment: discord.Attachment) -> bytes | None:
-        try:
-            async with self.session.get(attachment.url) as resp:
-                if resp.status != 200:
-                    return None
-                return await resp.read()
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            return None
+        return await download_discord_file(
+            self.session, attachment.proxy_url, ATTACHMENT_MAX_BYTES, self._download_slots
+        )
 
     def _log_channel_id(self, guild_id: int) -> int:
         settings = db.get_guild_settings(guild_id)
@@ -154,7 +156,11 @@ class ModLog(commands.Cog):
     async def on_message(self, message: discord.Message):
         if message.author.bot or not message.guild or self.session is None:
             return
-        attachments = [a for a in all_attachments(message) if a.size <= ATTACHMENT_MAX_BYTES]
+        attachments, budget = [], MESSAGE_MAX_BYTES
+        for a in all_attachments(message):
+            if a.size <= ATTACHMENT_MAX_BYTES and a.size <= budget:
+                attachments.append(a)
+                budget -= a.size
         if not attachments:
             return
         results = await asyncio.gather(*(self._download(a) for a in attachments))

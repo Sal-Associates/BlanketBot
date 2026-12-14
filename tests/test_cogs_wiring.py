@@ -34,7 +34,8 @@ def _embed(**kw):
         title=kw.get("title"), description=kw.get("description"), url=kw.get("url"),
         author=SimpleNamespace(name=None, url=None), footer=SimpleNamespace(text=None),
         fields=[SimpleNamespace(name=n, value=v) for n, v in kw.get("fields", [])],
-        image=SimpleNamespace(url=kw.get("image")), thumbnail=SimpleNamespace(url=kw.get("thumbnail")),
+        image=SimpleNamespace(url=kw.get("image"), proxy_url=kw.get("image_proxy")),
+        thumbnail=SimpleNamespace(url=kw.get("thumbnail"), proxy_url=kw.get("thumbnail_proxy")),
         to_dict=lambda kw=kw: dict(kw),
     )
 
@@ -65,7 +66,9 @@ def _snapshot(content="", embeds=(), attachments=()):
 
 def _att(name, **kw):
     return SimpleNamespace(filename=name, description=None, id=kw.get("id", 1), size=kw.get("size", 10),
-                           content_type=kw.get("content_type"), url=kw.get("url", "https://cdn.discordapp.com/x"))
+                           content_type=kw.get("content_type"),
+                           url=kw.get("url", "https://evil.example/direct.png"),
+                           proxy_url=kw.get("proxy_url", f"https://media.discordapp.net/attachments/1/{kw.get('id', 1)}/x.png"))
 
 
 @pytest.fixture
@@ -76,6 +79,11 @@ def automod(test_db):
 
 def _removed(message):
     return message.delete.await_count == 1
+
+
+def _with_poll(message, question, answers):
+    message.poll = SimpleNamespace(question=question, answers=[SimpleNamespace(text=a) for a in answers])
+    return message
 
 
 class TestAutomodScan:
@@ -95,6 +103,11 @@ class TestAutomodScan:
         lambda: _message("SPAM!"),
         lambda: _message("b4dw0rd"),
         lambda: _message("5 p 4 m"),
+        lambda: _with_poll(_message(""), "is badword allowed?", ["yes", "no"]),
+        lambda: _with_poll(_message(""), "fine question", ["yes", "b4dw0rd"]),
+        lambda: _message("join https://discord.com/../invite/abc"),
+        lambda: _message("join discord.com/./invite/abc"),
+        lambda: _message("join discord.com/%2e%2e/invite/abc"),
     ])
     def test_violations_are_removed(self, automod, build):
         message = build()
@@ -229,25 +242,44 @@ class TestModLog:
 
 
 class TestScamSources:
-    def test_collects_attachments_forwards_links_and_embeds(self):
+    def test_collects_attachments_forwards_and_embed_proxies(self):
         from cogs.scam_detection import collect_sources
         message = _message(
-            "look https://i.example.com/pic.PNG and https://example.com/page",
+            "look https://i.example.com/pic.png",
             attachments=[_att("a.png", id=1, content_type="image/png")],
-            embeds=[_embed(url="https://example.com/page", thumbnail="https://images-ext-1.discordapp.net/t.png")],
+            embeds=[_embed(url="https://i.example.com/pic.png",
+                           thumbnail="https://i.example.com/pic.png",
+                           thumbnail_proxy="https://images-ext-1.discordapp.net/external/abc/pic.png")],
             snapshots=[_snapshot("", attachments=[_att("b.png", id=2, content_type="image/png")])],
         )
-        keys = [s[0] for s in collect_sources(message)]
+        sources = collect_sources(message)
+        keys = [s[0] for s in sources]
         assert ("a", 1) in keys and ("a", 2) in keys
-        assert ("u", "https://i.example.com/pic.PNG") in keys
-        assert ("u", "https://images-ext-1.discordapp.net/t.png") in keys
-        assert ("u", "https://example.com/page") not in keys
+        assert ("u", "https://images-ext-1.discordapp.net/external/abc/pic.png") in keys
+        urls = [s[1] for s in sources]
+        assert all("evil.example" not in u and "i.example.com" not in u for u in urls)
 
-    def test_direct_image_link_is_not_scanned_twice_via_its_embed(self):
+    def test_attachments_are_downloaded_from_the_proxy_not_the_direct_url(self):
         from cogs.scam_detection import collect_sources
-        url = "https://i.example.com/pic.png"
-        message = _message(url, embeds=[_embed(url=url, thumbnail="https://images-ext-1.discordapp.net/p.png")])
-        assert [s[0] for s in collect_sources(message)] == [("u", url)]
+        att = _att("a.png", id=1, content_type="image/png",
+                   url="https://cdn.discordapp.com/attachments/1/1/a.png",
+                   proxy_url="https://media.discordapp.net/attachments/1/1/a.png")
+        (source,) = collect_sources(_message(attachments=[att]))
+        assert source[1] == "https://media.discordapp.net/attachments/1/1/a.png"
+
+    def test_attacker_hosts_are_never_collected(self):
+        from cogs.scam_detection import collect_sources
+        message = _message(
+            "https://evil.example/scam.png",
+            attachments=[_att("a.png", id=1, content_type="image/png", proxy_url="https://evil.example/a.png")],
+            embeds=[_embed(image="https://evil.example/e.png", image_proxy=None,
+                           thumbnail="https://evil.example/t.png", thumbnail_proxy="https://evil.example/t.png")],
+        )
+        assert collect_sources(message) == []
+
+    def test_text_links_are_not_fetched(self):
+        from cogs.scam_detection import collect_sources
+        assert collect_sources(_message("https://evil.example/scam.png https://cdn.discordapp.com/attachments/1/2/x.png")) == []
 
     def test_non_image_attachments_and_oversized_are_skipped(self):
         from cogs.scam_detection import collect_sources
@@ -261,6 +293,15 @@ class TestScamSources:
         from cogs.scam_detection import MAX_SOURCES, collect_sources
         message = _message(attachments=[_att(f"{i}.png", id=i, content_type="image/png") for i in range(30)])
         assert len(collect_sources(message)) == MAX_SOURCES
+
+    def test_total_download_budget_is_capped(self):
+        from cogs.scam_detection import MAX_ATTACHMENT_BYTES, MAX_MESSAGE_BYTES, collect_sources
+        count = MAX_MESSAGE_BYTES // MAX_ATTACHMENT_BYTES + 3
+        message = _message(attachments=[
+            _att(f"{i}.png", id=i, content_type="image/png", size=MAX_ATTACHMENT_BYTES) for i in range(count)
+        ])
+        total = sum(limit for _, _, limit in collect_sources(message))
+        assert total <= MAX_MESSAGE_BYTES
 
 
 class TestScamOcrRobustness:
@@ -283,3 +324,108 @@ class TestScamOcrRobustness:
         is_scam, embed, processed, scam_images = asyncio.run(cog._run_ocr(message, [b"corrupt", b"real-scam-image"]))
         assert is_scam is True
         assert calls == [b"corrupt", b"real-scam-image"]
+
+
+class TestModLogDownloads:
+    def test_attachments_are_downloaded_from_the_proxy_url(self, test_db, monkeypatch):
+        import cogs.mod_log as mod_log
+        from cogs.mod_log import ModLog
+        calls = []
+
+        async def fake_download(session, url, max_bytes, slots=None):
+            calls.append(url)
+            return b"data"
+
+        monkeypatch.setattr(mod_log, "download_discord_file", fake_download)
+        cog = ModLog(MagicMock())
+        cog.session = object()
+        message = _message(attachments=[_att("a.txt", id=1, size=4,
+                                             url="https://cdn.discordapp.com/direct", proxy_url="https://media.discordapp.net/proxy")])
+        asyncio.run(cog.on_message(message))
+        assert calls == ["https://media.discordapp.net/proxy"]
+        assert cog._files[1] == [(b"data", "a.txt")]
+
+    def test_per_message_download_budget(self, test_db, monkeypatch):
+        import cogs.mod_log as mod_log
+        from cogs.mod_log import ModLog
+        calls = []
+
+        async def fake_download(session, url, max_bytes, slots=None):
+            calls.append(url)
+            return b"x"
+
+        monkeypatch.setattr(mod_log, "download_discord_file", fake_download)
+        size = mod_log.ATTACHMENT_MAX_BYTES
+        count = mod_log.MESSAGE_MAX_BYTES // size + 4
+        cog = ModLog(MagicMock())
+        cog.session = object()
+        message = _message(attachments=[_att(f"{i}.bin", id=i, size=size) for i in range(count)])
+        asyncio.run(cog.on_message(message))
+        assert len(calls) == mod_log.MESSAGE_MAX_BYTES // size
+
+    def test_poll_text_is_logged(self, test_db):
+        from cogs.mod_log import ModLog
+        cog = ModLog(MagicMock())
+        channel = SimpleNamespace(send=AsyncMock())
+        message = _logged_message("")
+        message.guild = _channel_for(channel)
+        message.poll = SimpleNamespace(question="poll question", answers=[SimpleNamespace(text="answer one"), SimpleNamespace(text=None)])
+        asyncio.run(cog.on_message_delete(message))
+        description = channel.send.await_args.kwargs["embed"].description
+        assert "poll question" in description and "answer one" in description
+
+
+class TestAutomodPartialBlacklist:
+    def _add(self, test_db, *entries):
+        with test_db.get_db() as conn:
+            for link, kind in entries:
+                conn.execute("INSERT INTO automod_links (guild_id, link, list_type) VALUES (?, ?, ?)", (GUILD_ID, link, kind))
+
+    @pytest.mark.parametrize("entry,url,blocked", [
+        (".xyz", "https://anything.xyz/a", True),
+        (".xyz", "https://xyz.com/a", False),
+        ("casino", "https://bestcasino.net/a", True),
+        ("casino", "https://example.com/casino", False),
+        ("*promo*.com", "https://big-promo-deals.com", True),
+        ("*promo*.com", "https://promo.org", False),
+    ])
+    def test_entry_kinds(self, test_db, automod, entry, url, blocked):
+        self._add(test_db, (entry, "blacklist"))
+        message = _message(f"look {url}")
+        asyncio.run(automod._scan(message, check_spam=False))
+        assert _removed(message) is blocked
+
+    def test_whitelisted_domain_beats_blocked_tld(self, test_db, automod):
+        self._add(test_db, (".xyz", "blacklist"), ("good.xyz", "whitelist"))
+        good, bad = _message("https://good.xyz/page"), _message("https://bad.xyz/page")
+        asyncio.run(automod._scan(good, check_spam=False))
+        asyncio.run(automod._scan(bad, check_spam=False))
+        assert not _removed(good) and _removed(bad)
+
+
+class TestAutomodFloodResistance:
+    def test_each_hostile_message_blocks_the_loop_only_briefly(self, test_db, automod):
+        with test_db.get_db() as conn:
+            for i in range(300):
+                conn.execute("INSERT INTO banned_words (guild_id, word, match_mode) VALUES (?, ?, 'contains')", (GUILD_ID, f"banned{i:03d}word"))
+
+        async def run():
+            lags, stop = [], False
+
+            async def heartbeat():
+                loop = asyncio.get_running_loop()
+                while not stop:
+                    start = loop.time()
+                    await asyncio.sleep(0.002)
+                    lags.append(loop.time() - start - 0.002)
+
+            beat = asyncio.create_task(heartbeat())
+            hostile = ["a" * 4000, "a." * 2000, "\u0430" * 4000, "%41" * 1300, "4@$0" * 1000]
+            for i in range(60):
+                await automod._scan(_message(hostile[i % 5] + str(i)), check_spam=False)
+                await asyncio.sleep(0)
+            stop = True
+            await beat
+            return max(lags)
+
+        assert asyncio.run(run()) < 0.1

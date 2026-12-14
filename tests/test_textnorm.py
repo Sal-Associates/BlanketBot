@@ -172,3 +172,120 @@ class TestLeetspeak:
     def test_plain_matching_is_unchanged_by_leet_support(self):
         assert find_banned("badword", RULES) == "badword"
         assert find_banned("this is fine", RULES) is None
+
+
+TRAVERSAL_INVITES = [
+    "https://discord.com/../invite/salc1",
+    "discord.com/./invite/salc1",
+    "discord.com/%2e%2e/invite/salc1",
+    "discord.com/%252e%252e/invite/salc1",
+    "discord.com//invite/salc1",
+    "discord.com/foo/../invite/x",
+    "discord.com/foo/..%2finvite/x",
+    "https://discord.com\\..\\invite\\x",
+    "discord.com/a/b/../../invite/x",
+]
+
+
+class TestPathTraversal:
+    @pytest.mark.parametrize("text", TRAVERSAL_INVITES)
+    def test_dot_segments_cannot_hide_an_invite(self, text):
+        assert has_invite(text)
+
+    @pytest.mark.parametrize("text", [
+        "discord.com/?x=invite/abc", "discord.gg/?x=1", "discord.com/channels/../invite_not",
+        "discord.com/foo/../channels/1", "https://evil.com/@discord.gg/abc",
+        "https://youtube.com/redirect?to=discord.gg/abc",
+    ])
+    def test_lookalike_paths_are_not_invites(self, text):
+        assert not has_invite(text)
+
+    def test_resolved_path_is_used_for_list_matching(self):
+        assert blocked_link("https://evil.com/safe/../bad", ["evil.com/bad"], ["evil.com/safe"])
+        assert not blocked_link("https://evil.com/bad/../safe/x", ["evil.com/bad"], [])
+
+
+class TestBlacklistEntryKinds:
+    @pytest.mark.parametrize("url,black,white,expected", [
+        ("https://foo.xyz/a", [".xyz"], [], True),
+        ("https://xyz.com/a", [".xyz"], [], False),
+        ("https://good.xyz/a", [".xyz"], ["good.xyz"], False),
+        ("https://bestcasino.net", ["casino"], [], True),
+        ("https://example.com/casino", ["casino"], [], False),
+        ("https://casino.example.org", ["*casino*"], [], True),
+        ("https://big-promo-deals.com", ["*promo*.com"], [], True),
+        ("https://evil.co.uk", ["evil.*"], [], True),
+        ("https://notevil.com", ["evil.com"], [], False),
+        ("https://sub.evil.com/x", ["evil.com"], [], True),
+        ("https://youtube.com/x", [".com"], ["youtube.com"], False),
+        ("https://other.com/x", [".com"], ["youtube.com"], True),
+        ("https://bestcasino.net", ["casino"], ["bestcasino.net"], False),
+    ])
+    def test_matching(self, url, black, white, expected):
+        assert bool(blocked_link(url, black, white)) is expected
+
+    @pytest.mark.parametrize("entry", ["evil.com", ".xyz", "casino", "*promo*.com", "https://evil.com/path"])
+    def test_valid_entries(self, entry):
+        from textnorm import validate_entry
+        assert validate_entry(entry) is None
+
+    @pytest.mark.parametrize("entry", ["", "   ", "ab", "*", "**", "a*b", "*.*.*.*.*.*.com"])
+    def test_invalid_entries(self, entry):
+        from textnorm import validate_entry
+        assert validate_entry(entry) is not None
+
+
+class TestHostileInputIsBounded:
+    HOSTILE = {
+        "a": "a" * 4000, "dots": "a." * 2000, "at": "@" * 4000, "dash": "-" * 4000, "scheme": "http:" * 800,
+        "path": "a.b/" * 1000, "pct": "%41" * 1300, "spaces": " " * 4000, "cyrillic": "\u0430" * 4000,
+        "mixed": "\u0430b\u0441d" * 1000, "userinfo": "a@b." * 1000, "leet": "4@$0" * 1000,
+    }
+
+    @pytest.mark.parametrize("name", list(HOSTILE))
+    def test_full_scan_stays_fast(self, name):
+        import time
+        import textnorm
+        text = self.HOSTILE[name]
+        textnorm.normalize_text.cache_clear()
+        textnorm.extract_urls.cache_clear()
+        rules = [(w, "contains") for w in ["badword", "casino", "slurone", "slurtwo", "spamlink"] * 40]
+        start = time.perf_counter()
+        find_banned(text, rules)
+        has_invite(text)
+        blocked_link(text, ["evil.com", ".xyz"], ["good.com"])
+        assert time.perf_counter() - start < 0.25
+
+    def test_url_extraction_scales_linearly(self):
+        import time
+        import textnorm
+
+        def cost(n):
+            textnorm.normalize_text.cache_clear()
+            textnorm.extract_urls.cache_clear()
+            best = 1e9
+            for _ in range(3):
+                textnorm.extract_urls.cache_clear()
+                start = time.perf_counter()
+                textnorm.extract_urls("a" * n)
+                best = min(best, time.perf_counter() - start)
+            return best
+
+        small, large = cost(4000), cost(32000)
+        assert large < small * 40 + 0.01
+
+    def test_overlong_hosts_and_labels_are_ignored(self):
+        assert extract_urls("a" * 300 + ".com/x") == ()
+        assert extract_urls(("a" * 64) + ".com") == ()
+
+
+def test_cached_normalizer_matches_the_reference_implementation():
+    import random
+    import textnorm
+    rng = random.Random(1337)
+    pools = [range(0x20, 0x7f), range(0xa0, 0x250), range(0x370, 0x400), range(0x400, 0x530), range(0x2000, 0x2070),
+             range(0xff00, 0xfff0), range(0x300, 0x370), range(0x1d400, 0x1d7ff), range(0x3040, 0x30ff),
+             range(0xe0000, 0xe0080), range(0, 32)]
+    for _ in range(500):
+        text = "".join(chr(rng.choice(rng.choice(pools))) for _ in range(rng.randint(1, 80)))
+        assert textnorm.normalize_text(text) == textnorm._fold(text, textnorm.CONFUSABLES)

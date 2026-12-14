@@ -3,7 +3,7 @@ import discord
 from discord.ext import commands
 import db
 from checks import _is_mod, administrator_check
-from textnorm import blocked_link, find_banned, has_invite, parse_entry
+from textnorm import blocked_link, find_banned, has_invite, parse_entry, validate_entry
 from utils import collect_text, content_text, error_embed
 
 THRESHOLD_RANGES = {
@@ -23,7 +23,6 @@ THRESHOLD_DEFAULTS = {
 class Automod(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        # (guild_id, user_id) -> (count, first_timestamp)
         self._spam_tracker: dict[tuple[int, int], tuple[int, float]] = {}
 
     def _prune_spam_tracker(self, now: float, window: int):
@@ -50,6 +49,14 @@ class Automod(commands.Cog):
                 if row:
                     return True
         return False
+
+    def _analyze(self, guild_id: int, text: str, check_invite: bool) -> str | None:
+        reason = self._check_banned_words(guild_id, text)
+        if not reason and check_invite and has_invite(text):
+            reason = "Discord invite link"
+        if not reason:
+            reason = self._check_links(guild_id, text)
+        return reason
 
     def _check_banned_words(self, guild_id: int, text: str) -> str | None:
         with db.get_db() as conn:
@@ -110,13 +117,7 @@ class Automod(commands.Cog):
         text = collect_text(message)
         content = content_text(message)
 
-        reason = self._check_banned_words(message.guild.id, text)
-
-        if not reason and settings["anti_invite"] and has_invite(text):
-            reason = "Discord invite link"
-
-        if not reason:
-            reason = self._check_links(message.guild.id, text)
+        reason = self._analyze(message.guild.id, text, bool(settings["anti_invite"]))
 
         if not reason and settings["anti_mention"]:
             mention_count = len(message.mentions) + len(message.role_mentions)
@@ -180,6 +181,14 @@ class Automod(commands.Cog):
     async def _add_links(self, ctx, links: str, list_type: str, other_type: str):
         items = [i.strip() for i in links.split(",") if i.strip()]
         added, skipped = [], []
+        valid = []
+        for item in items:
+            problem = validate_entry(item)
+            if problem:
+                skipped.append(f"`{item}` was not added: {problem}")
+            else:
+                valid.append(item)
+        items = valid
         with db.get_db() as conn:
             rows = conn.execute(
                 "SELECT link, list_type FROM automod_links WHERE guild_id = ?", (ctx.guild.id,)
@@ -384,7 +393,7 @@ class Automod(commands.Cog):
     @automod.group(name="blacklist", invoke_without_command=True)
     @administrator_check()
     async def automod_blacklist(self, ctx):
-        await ctx.send("❌ Usage: `?automod blacklist add|remove|list <link>`")
+        await ctx.send("❌ Usage: `?automod blacklist add|remove|list <domain, .tld, keyword or *pattern>`")
 
     @automod_blacklist.command(name="add")
     @administrator_check()
@@ -405,7 +414,7 @@ class Automod(commands.Cog):
                 (ctx.guild.id,)
             ).fetchall()
         if not rows:
-            await ctx.send("No blacklisted links. Links are allowed by default — add entries here to block specific domains.")
+            await ctx.send("No blacklisted links. Links are allowed by default. Add a domain (`evil.com`), a TLD (`.xyz`), a keyword (`casino`) or a pattern (`*promo*.com`) to block links.")
             return
         await ctx.send("Blacklisted links:\n" + "\n".join(f"`{r['link']}`" for r in rows))
 

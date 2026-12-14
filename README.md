@@ -211,7 +211,7 @@ Automod is disabled by default. Enable it with `?automod on`. Members with a mod
 | `?automod word add contains\|exact <word,...>` | Add banned words (comma-separated) |
 | `?automod word del <#id or text>` | Remove a banned word by ID or value |
 | `?automod word list` | List banned words |
-| `?automod blacklist add <domain,...>` | Block domains/URLs |
+| `?automod blacklist add <entry,...>` | Block links. An entry is a domain (`evil.com`, also blocks subdomains), a TLD (`.xyz`), a keyword that appears in the host (`casino`) or a `*` pattern (`*promo*.com`). |
 | `?automod blacklist remove <domain>` | Remove a blacklisted domain |
 | `?automod blacklist list` | List blacklisted domains |
 | `?automod whitelist add <domain,...>` | Whitelist domains (bypass blacklist) |
@@ -233,7 +233,7 @@ Automod is disabled by default. Enable it with `?automod on`. Members with a mod
 
 Links are allowed by default. Add domains to the blacklist to block them. The whitelist exempts a domain from the blacklist. Invite blocking is separate and does not depend on the blacklist.
 
-**What automod scans:** the message text, embed titles, descriptions, fields, footers and URLs, attachment file names and descriptions, sticker names, and the same fields of forwarded messages. Edited messages are scanned again with every check except spam. Embeds that Discord adds after posting (link previews) are scanned when they appear.
+**What automod scans:** the message text, poll questions and answers, embed titles, descriptions, fields, footers and URLs, attachment file names and descriptions, sticker names, and the same fields of forwarded messages. At most 16,000 characters per message are scanned. Edited messages are scanned again with every check except spam. Embeds that Discord adds after posting (link previews) are scanned when they appear.
 
 **How text is compared:** before matching, text is normalized. Zero-width and other invisible characters are removed, accents and combining marks are stripped, case is folded, and lookalike characters from other scripts (for example Cyrillic `а` or fullwidth `ｄ`) are mapped to their Latin equivalents. The lookalike table is generated from the Unicode confusables data by `scripts/gen_confusables.py`.
 
@@ -241,9 +241,11 @@ Links are allowed by default. Add domains to the blacklist to block them. The wh
 
 **Leetspeak:** digits and symbols are read as letters (`0 3 4 5 7 8 9 @ $` and `1 ! |` for `i` or `l`, `+` for `t`) so `b4dw0rd`, `$p@m` and `sh!t` match. To avoid false positives this only happens inside a word that contains real letters, and only when the substitutions do not outnumber the letters (short words of up to 4 characters are exempt). Plain numbers are untouched, so `455` is not `ass` and `5 hits` is not `shit`. The characters `!`, `|` and `+` only count inside a word, so `lol!!!` is not `loli`. Where a character could be either letter, both readings are tried. Digits in a banned word you add are taken literally. Not covered: multi-character substitutions (`|<`, `\/\/`, `ph`), the digits `2` and `6`, and words written entirely in symbols such as `@$$`. Hash-like strings can occasionally trip very short `contains` words.
 
-**Links and invites:** URLs are parsed rather than pattern-matched, so ports (`discord.gg:443`), trailing dots, backslashes, percent-encoding (`%64iscord.gg`), user-info tricks (`youtube.com@evil.com`), scheme variants and bracket obfuscation (`discord[.]gg`) all resolve to the real host. Entries match the host and its subdomains, so `evil.com/youtube.com` is not treated as `youtube.com`. Invite blocking covers Discord invites and Telegram links.
+**Links and invites:** URLs are parsed rather than pattern-matched, so ports (`discord.gg:443`), trailing dots, backslashes, percent-encoding (`%64iscord.gg`), user-info tricks (`youtube.com@evil.com`), scheme variants and bracket obfuscation (`discord[.]gg`) all resolve to the real host. Dot segments in paths are resolved before matching (`discord.com/../invite/x`, `discord.com/./invite/x` and `discord.com/%2e%2e/invite/x` are all invites). Entries match the host, so `evil.com/youtube.com` is not treated as `youtube.com`. Invite blocking covers Discord invites and Telegram links.
 
-**Blacklist and whitelist conflicts:** the more specific entry wins (`evil.com/safe` on the whitelist overrides `evil.com` on the blacklist, and the reverse). On a tie the blacklist wins. Adding a domain that is already on the other list is rejected.
+**Blacklist entry types:** a domain entry (`evil.com`) matches that host and its subdomains and can include a path (`evil.com/promo`). A TLD entry (`.xyz`) matches every host ending in it. A keyword (at least 3 characters, no dot) matches any host containing it. A `*` pattern (at most 4 wildcards, at least 3 literal characters) is matched against the host. Keywords and patterns match the host only, not the path.
+
+**Blacklist and whitelist conflicts:** the more specific entry wins. Domain entries beat TLD entries, which beat patterns, which beat keywords, so whitelisting `good.xyz` overrides blacklisting `.xyz`. Within a type, the longer host or path wins (`evil.com/safe` on the whitelist overrides `evil.com` on the blacklist, and the reverse). On a tie the blacklist wins. Adding an entry that is already on the other list is rejected.
 
 Removed messages get a generic notice. The matched word is not shown to the user.
 
@@ -266,7 +268,7 @@ The previous permission state is saved when a channel is locked and restored on 
 
 ## Scam Image Detection
 
-Every image from a non-bot user is downloaded and scanned with Tesseract OCR. Sources are image attachments, images in forwarded messages, image links in the message text, and images in embeds (including link previews, which are scanned when Discord adds them or the message is edited). Up to 8 images are scanned per message. A corrupt or unreadable image is skipped and the remaining images are still scanned. The recognized text is compared against a list of scam keywords using fuzzy matching. When enough keywords match, the bot:
+Every image from a non-bot user is downloaded and scanned with Tesseract OCR. Sources are image attachments, images in forwarded messages, and images in embeds, including link previews, which are scanned when Discord adds them or the message is edited. Up to 8 images are scanned per message. A corrupt or unreadable image is skipped and the remaining images are still scanned. The recognized text is compared against a list of scam keywords using fuzzy matching. When enough keywords match, the bot:
 
 1. Times the user out for 60 seconds
 2. Forwards the original message to the log channel
@@ -277,13 +279,13 @@ Images from detected scam messages are hashed with SHA-256 and saved to `scam_ha
 
 Scam detection needs no configuration. Alerts go to the server's log channel.
 
-Images that are linked rather than attached are fetched by the bot, so the fetcher is restricted: only `http` and `https` on ports 80 and 443, no embedded credentials, and every address a name resolves to must be public. Loopback, private, link-local and other internal ranges are refused, including legacy forms such as `127.1` and `2130706433`, and the check is repeated on each redirect (at most 3). Responses must be images and are limited to 8 MB.
+The bot only downloads from Discord's own media hosts, using each attachment's `proxy_url` and each embed image's `proxy_url`. It never contacts a host named in a message. That means a linked image is fetched by Discord, not by the bot, so the poster cannot log the bot's IP address or serve the bot a different image than users see (the proxy copy is what Discord shows everyone). Links that never produce an embed are not scanned. Downloads are limited to 20 MB per attachment, 4 MB per embed image and 48 MB per message, with 4 downloads and 2 OCR jobs running at once.
 
 ---
 
 ## Logging
 
-The log channel receives mod action cases, member joins and leaves, message edits and message deletions. Deleted messages are logged with their attachments re-uploaded, including non-image files and files from forwarded messages. Files are cached in memory (up to 8 MB each, 128 MB in total, 500 messages), so attachments from before a bot restart cannot be recovered. Attachments that are too large or could not be downloaded are still listed by name and size, marked "not saved".
+The log channel receives mod action cases, member joins and leaves, message edits and message deletions. Deleted messages are logged with their attachments re-uploaded, including non-image files and files from forwarded messages. Files are downloaded from Discord's proxy URLs and cached in memory (up to 8 MB each, 24 MB per message, 128 MB in total, 500 messages), so attachments from before a bot restart cannot be recovered. Attachments that are too large or could not be downloaded are still listed by name and size, marked "not saved". Poll questions and answers are included in the logged text.
 
 Long messages are never dropped from the log. Text that does not fit in an embed is clipped and the full text is attached as a file (`message.txt`, or `before.txt` and `after.txt` for edits). If an upload fails, the entry is posted without the files.
 

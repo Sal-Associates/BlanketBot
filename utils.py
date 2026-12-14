@@ -1,6 +1,13 @@
+import asyncio
 import re
-import discord
 from datetime import timedelta
+from urllib.parse import urlsplit
+
+import aiohttp
+import discord
+
+MAX_SCAN_CHARS = 16000
+MAX_REDIRECTS = 3
 
 MENTION_RE = re.compile(r"^<@!?(\d+)>$")
 SNOWFLAKE_RE = re.compile(r"^\d{17,20}$")
@@ -132,8 +139,16 @@ def _embed_texts(embed) -> list[str]:
     return [p for p in parts if p]
 
 
+def poll_texts(message) -> list[str]:
+    poll = getattr(message, "poll", None)
+    if poll is None:
+        return []
+    parts = [poll.question, *(answer.text for answer in poll.answers)]
+    return [p for p in parts if p]
+
+
 def collect_text(message) -> str:
-    parts = []
+    parts = poll_texts(message)
     for src in message_sources(message):
         if src.content:
             parts.append(src.content)
@@ -145,8 +160,44 @@ def collect_text(message) -> str:
                 parts.append(att.description)
         for sticker in getattr(src, "stickers", []):
             parts.append(sticker.name)
-    return "\n".join(parts)
+    return "\n".join(parts)[:MAX_SCAN_CHARS]
 
 
 def content_text(message) -> str:
     return "\n".join(src.content for src in message_sources(message) if src.content)
+
+
+def is_discord_media_url(url: str | None) -> bool:
+    if not url:
+        return False
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if parts.scheme != "https" or parts.username is not None or parts.port not in (None, 443):
+        return False
+    return host == "cdn.discordapp.com" or host.endswith(".discordapp.net") or host == "discordapp.net"
+
+
+async def download_discord_file(session: aiohttp.ClientSession, url: str | None, max_bytes: int, slots: asyncio.Semaphore | None = None) -> bytes | None:
+    if not is_discord_media_url(url):
+        return None
+
+    async def fetch():
+        async with session.get(url, max_redirects=MAX_REDIRECTS) as resp:
+            if resp.status != 200 or not is_discord_media_url(str(resp.url)):
+                return None
+            if resp.content_length is not None and resp.content_length > max_bytes:
+                return None
+            data = bytearray()
+            async for chunk in resp.content.iter_chunked(65536):
+                data += chunk
+                if len(data) > max_bytes:
+                    return None
+            return bytes(data)
+
+    try:
+        if slots is None:
+            return await fetch()
+        async with slots:
+            return await fetch()
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return None
